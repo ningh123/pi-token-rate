@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
 ### Added
 
 - pi-subflow children are counted beside pi-subagents'. A pi-subflow ask is its
@@ -169,6 +171,7 @@ All notable changes to this project are documented in this file. The format foll
   average, the session peak and the session output, plus `/token-rate stats`,
   `/token-rate reset` and configurable position, detail, tick and window.
 
+[0.4.0]: https://github.com/ningh123/pi-token-rate/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/ningh123/pi-token-rate/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ningh123/pi-token-rate/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ningh123/pi-token-rate/compare/v0.2.0...v0.3.0
