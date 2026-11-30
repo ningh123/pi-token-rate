@@ -33,6 +33,8 @@ interface Harness {
 	prefs: { type: string; data: unknown }[];
 	/** Requests captured on the pi-subagents RPC channel, oldest first. */
 	rpcRequests: { requestId: string; method: string }[];
+	/** Requests captured on the pi-subflow RPC channel, oldest first. */
+	subflowRequests: { requestId: string; method: string }[];
 	ctx: unknown;
 	/**
 	 * What `ctx.isIdle()` answers: whether pi has an agent run, a compaction, a
@@ -49,6 +51,10 @@ interface Harness {
 	answerMethod(method: string, data: unknown): void;
 	/** Answer the newest status request the way pi-subagents would. */
 	answerStatus(data: unknown): void;
+	/** Answer the newest pi-subflow request of one method. */
+	answerSubflow(method: string, data: unknown): void;
+	/** Answer the newest pi-subflow cost request. */
+	answerSubflowCost(report: unknown): void;
 	command(args?: string): Promise<void>;
 	completions(prefix: string): { value: string; label: string; description?: string }[] | null;
 	/** Visible text of the installed widget. */
@@ -77,6 +83,7 @@ function createHarness(
 	const branch: unknown[] = [];
 	const prefs: { type: string; data: unknown }[] = [];
 	const rpcRequests: { requestId: string; method: string }[] = [];
+	const subflowRequests: { requestId: string; method: string }[] = [];
 	const busHandlers = new Map<string, ((data: unknown) => void)[]>();
 	const harness = { placement: undefined as string | undefined };
 	const bus =
@@ -84,9 +91,12 @@ function createHarness(
 			? undefined
 			: {
 					emit(channel: string, data: unknown) {
-						if (channel === "subagents:rpc:v1:request") {
-							const request = data as { requestId?: string; method?: string };
-							if (request?.requestId) rpcRequests.push({ requestId: request.requestId, method: request.method ?? "" });
+						const request = data as { requestId?: string; method?: string };
+						if (channel === "subagents:rpc:v1:request" && request?.requestId) {
+							rpcRequests.push({ requestId: request.requestId, method: request.method ?? "" });
+						}
+						if (channel === "pi-subflow:rpc:v1:request" && request?.requestId) {
+							subflowRequests.push({ requestId: request.requestId, method: request.method ?? "" });
 						}
 						for (const handler of busHandlers.get(channel) ?? []) handler(data);
 					},
@@ -173,6 +183,7 @@ function createHarness(
 		branch,
 		prefs,
 		rpcRequests,
+		subflowRequests,
 		get placement() {
 			return harness.placement;
 		},
@@ -202,6 +213,20 @@ function createHarness(
 		},
 		answerStatus(data: unknown) {
 			this.answerMethod("status", data);
+		},
+		answerSubflow(method: string, data: unknown) {
+			const request = [...subflowRequests].reverse().find((candidate) => candidate.method === method);
+			assert.ok(request, `a pi-subflow ${method} request was sent`);
+			bus?.emit(`pi-subflow:rpc:v1:reply:${request.requestId}`, {
+				version: 1,
+				requestId: request.requestId,
+				method,
+				success: true,
+				data,
+			});
+		},
+		answerSubflowCost(report: unknown) {
+			this.answerSubflow("cost", report);
 		},
 		async command(args = "") {
 			const command = commands.get("token-rate");
@@ -241,6 +266,32 @@ async function stream(harness: Harness, deltas: number, stepMs: number): Promise
 /** One measured assistant message with 400 reported output tokens. */
 function completedMessage(output = 400) {
 	return { message: { role: "assistant", usage: { output }, stopReason: "stop" } };
+}
+
+/** A cost report shaped like pi-subagents', with `output` tokens per child. */
+function costReport(output: number, count = 2, unresolved = 0) {
+	return {
+		version: 1,
+		parent: { input: 1000, output: 400, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+		children: Array.from({ length: count }, () => ({
+			label: "Child",
+			usage: { input: 10, output, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+		})),
+		childTotal: { input: 10 * count, output: output * count, cacheRead: 0, cacheWrite: 0, cost: 0, turns: count },
+		total: { input: 1010, output: 400 + output * count, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 + count },
+		unresolvedAsyncChildren: unresolved,
+	};
+}
+
+/** A session with one measured reply, ready for a child accounting report. */
+async function startedHarness(timing: { liveCoalesceMs?: number; liveWatchdogMs?: number } = {}): Promise<Harness> {
+	const harness = createHarness(timing);
+	await harness.emit("session_start", { reason: "startup" });
+	await harness.emit("turn_start", {});
+	await harness.emit("message_start", { message: { role: "assistant" } });
+	await stream(harness, 10, 5);
+	await harness.emit("message_end", completedMessage(400));
+	return harness;
 }
 
 describe("the widget line", () => {
@@ -1040,32 +1091,6 @@ describe("lifecycle and commands", () => {
 });
 
 describe("subagent children", () => {
-	/** A cost report shaped like pi-subagents', with `output` tokens per child. */
-	function costReport(output: number, count = 2, unresolved = 0) {
-		return {
-			version: 1,
-			parent: { input: 1000, output: 400, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
-			children: Array.from({ length: count }, () => ({
-				label: "Child",
-				usage: { input: 10, output, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
-			})),
-			childTotal: { input: 10 * count, output: output * count, cacheRead: 0, cacheWrite: 0, cost: 0, turns: count },
-			total: { input: 1010, output: 400 + output * count, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 + count },
-			unresolvedAsyncChildren: unresolved,
-		};
-	}
-
-	/** A session with one measured reply, ready for a cost report. */
-	async function startedHarness(timing: { liveCoalesceMs?: number; liveWatchdogMs?: number } = {}): Promise<Harness> {
-		const harness = createHarness(timing);
-		await harness.emit("session_start", { reason: "startup" });
-		await harness.emit("turn_start", {});
-		await harness.emit("message_start", { message: { role: "assistant" } });
-		await stream(harness, 10, 5);
-		await harness.emit("message_end", completedMessage(400));
-		return harness;
-	}
-
 	it("asks pi-subagents for the accounting at startup and every turn boundary", async () => {
 		const harness = await startedHarness();
 		// session_start asked once already, ready re-asks even though that first
@@ -1462,5 +1487,269 @@ describe("subagent children", () => {
 		harness.answerStatus({ fleet: fleetView(5000) });
 		await sleep(0);
 		assert.match(harness.line(120), /sub 5\.0k tok/);
+	});
+});
+
+describe("pi-subflow children", () => {
+	/** One ask as pi-subflow's cost report lists it: settled, with what it consumed. */
+	function ask(
+		runId: string,
+		askId: string,
+		output: number,
+		input = 0,
+		cacheRead = 0,
+		options: { billed?: boolean; state?: string } = {},
+	) {
+		return {
+			runId,
+			askId,
+			label: "Ask",
+			agent: "Worker",
+			phase: "main",
+			usage: { input, output, cacheRead, cacheWrite: 0, cost: 0, turns: 1 },
+			state: options.state ?? "done",
+			billed: options.billed ?? true,
+		};
+	}
+
+	/**
+	 * A cost report shaped like pi-subflow's. Its `parent` is large on purpose:
+	 * this session measures its own parent turns, so counting the field again
+	 * would double every one of them.
+	 */
+	function subflowReport(children: unknown[], unresolved = 0) {
+		return {
+			version: 1,
+			sessionId: "session-1",
+			parent: { input: 50_000, output: 9000, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 7 },
+			children,
+			childTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+			total: { input: 50_000, output: 9000, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 7 },
+			unresolvedAsyncChildren: unresolved,
+		};
+	}
+
+	/** One usage event as pi-subflow publishes it after a child turn or at finish. */
+	function usage(
+		runId: string,
+		askId: string,
+		output: number,
+		options: { billed?: boolean; sessionId?: string; input?: number; state?: string } = {},
+	) {
+		return {
+			version: 1,
+			sessionId: options.sessionId ?? "session-1",
+			runId,
+			askId,
+			agentKey: "worker",
+			agent: "Worker",
+			phase: "main",
+			usage: { input: options.input ?? 0, output, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+			state: options.state ?? "running",
+			billed: options.billed ?? true,
+			at: 1,
+		};
+	}
+
+	/** One child notice as pi-subflow publishes it when an ask changes state. */
+	function childEvent(runId: string, askId: string, state: string, output = 0) {
+		return {
+			version: 1,
+			sessionId: "session-1",
+			runId,
+			askId,
+			agentKey: "worker",
+			agent: "Worker",
+			phase: "main",
+			state,
+			usage: { input: 0, output, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+			at: 1,
+		};
+	}
+
+	/** Answer the cost request session_start already sent, so the next one is a fresh request. */
+	function settleStartup(harness: Harness): void {
+		harness.answerSubflowCost(subflowReport([]));
+	}
+
+	it("asks pi-subflow for the accounting at startup and on a readiness notice", async () => {
+		const harness = await startedHarness();
+		assert.equal(harness.subflowRequests.length, 1);
+		assert.equal(harness.subflowRequests[0].method, "cost");
+		settleStartup(harness);
+
+		// The event surface announces readiness, and a reload announces it again.
+		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-1", capabilities: {} });
+		assert.equal(harness.subflowRequests.length, 2);
+		harness.answerSubflowCost(subflowReport([]));
+
+		// The RPC server announces that it listens on a channel of its own.
+		harness.busEmit("pi-subflow:rpc:v1:ready", { version: 1, sessionId: "session-1", capabilities: {} });
+		assert.equal(harness.subflowRequests.length, 3);
+		harness.answerSubflowCost(subflowReport([]));
+
+		// A turn boundary asks again, exactly as pi-subagents is asked.
+		await harness.emit("agent_settled", {});
+		assert.equal(harness.subflowRequests.length, 4);
+
+		// A notice that names no session is still this session's.
+		harness.busEmit("pi-subflow:ready", {});
+		assert.equal(harness.subflowRequests.length, 5);
+	});
+
+	it("shows the children of a pi-subflow session, never its parent total", async () => {
+		const harness = await startedHarness();
+		settleStartup(harness);
+		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-1", capabilities: {} });
+		harness.answerSubflowCost(subflowReport([ask("wf-1", "ask-a", 17_000), ask("wf-1", "ask-b", 17_000)]));
+
+		const line = harness.line(120);
+		assert.match(line, /sub 34k tok/, line);
+		// The parent's own 400 tokens are still all the headline knows about.
+		assert.match(line, /400 tok/, line);
+
+		await harness.command("stats");
+		const summary = harness.notifications.at(-1) ?? "";
+		assert.match(summary, /children {2}34k tok\s+2 subagents · parallel output, never in the rates above/, summary);
+	});
+
+	it("sums both engines when a session runs both", async () => {
+		const harness = await startedHarness();
+		harness.busEmit("subagents:rpc:v1:ready", {});
+		harness.answerCost(costReport(10_000, 2));
+		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-1", capabilities: {} });
+		harness.answerSubflowCost(subflowReport([ask("wf-1", "ask-a", 5000)]));
+
+		// 20k from pi-subagents and 5k from pi-subflow, in one segment.
+		const line = harness.line(120);
+		assert.match(line, /sub 25k tok/, line);
+
+		await harness.command("stats");
+		const summary = harness.notifications.at(-1) ?? "";
+		assert.match(summary, /children {2}25k tok\s+3 subagents/, summary);
+
+		// An empty report clears only its own source: pi-subagents keeps its 20k.
+		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-1", capabilities: {} });
+		harness.answerSubflowCost(subflowReport([]));
+		assert.match(harness.line(120), /sub 20k tok/, harness.line(120));
+	});
+
+	it("keeps the asks of one run apart and replaces each total", async () => {
+		const harness = await startedHarness();
+		settleStartup(harness);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 3000));
+		assert.match(harness.line(120), /sub 3\.0k tok/, harness.line(120));
+
+		// The next turn of the same ask replaces its total instead of adding it.
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 5000));
+		assert.match(harness.line(120), /sub 5\.0k tok/, harness.line(120));
+		assert.doesNotMatch(harness.line(120), /sub 8\.0k/, harness.line(120));
+
+		// A second ask under the same run is a child of its own.
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-b", 2000));
+		assert.match(harness.line(120), /sub 7\.0k tok/, harness.line(120));
+	});
+
+	it("hands a settled ask from the live view to the report without double counting", async () => {
+		const harness = await startedHarness();
+		settleStartup(harness);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 5000));
+		assert.match(harness.line(120), /sub 5\.0k tok/, harness.line(120));
+
+		// The ask settles: its state is the hint to read the final accounting.
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-a", "done", 5000));
+		// A second settle of the same tick folds into the same read.
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-b", "done", 2000));
+		// The read waits a microtask, so the settles' rows are there to count.
+		await sleep(0);
+		assert.equal(harness.subflowRequests.length, 2);
+		harness.answerSubflowCost(subflowReport([ask("wf-1", "ask-a", 5000)]));
+		assert.match(harness.line(120), /sub 5\.0k tok/, harness.line(120));
+		assert.doesNotMatch(harness.line(120), /sub 10k/, harness.line(120));
+
+		// A last usage event that lands after the report is already counted.
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 5000, { state: "done" }));
+		assert.match(harness.line(120), /sub 5\.0k tok/, harness.line(120));
+	});
+
+	it("adds nothing for a replayed ask that was billed nothing", async () => {
+		const harness = await startedHarness();
+		settleStartup(harness);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 0, { billed: false, state: "replayed" }));
+		assert.doesNotMatch(harness.line(120), /sub /, harness.line(120));
+
+		await harness.command("stats");
+		assert.doesNotMatch(harness.notifications.at(-1) ?? "", /children/, "a replay is no child to show");
+
+		// A live child beside the replay is drawn on its own.
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-b", 4000));
+		assert.match(harness.line(120), /sub 4\.0k tok/, harness.line(120));
+	});
+
+	it("counts no replayed or cached ask that a cost report lists", async () => {
+		const harness = await startedHarness();
+		settleStartup(harness);
+		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-1", capabilities: {} });
+		harness.answerSubflowCost(subflowReport([ask("wf-1", "ask-a", 0, 0, 0, { billed: false, state: "cached" })]));
+		assert.doesNotMatch(harness.line(120), /sub /, harness.line(120));
+
+		await harness.command("stats");
+		assert.doesNotMatch(harness.notifications.at(-1) ?? "", /children/, "a cache hit is no child to show");
+
+		// A billed child beside a replay is the only one counted, and the report's
+		// zeroed usage for the replay cannot inflate the count.
+		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-1", capabilities: {} });
+		harness.answerSubflowCost(
+			subflowReport([ask("wf-1", "ask-b", 4000), ask("wf-1", "ask-c", 9000, 0, 0, { billed: false, state: "replayed" })]),
+		);
+		const line = harness.line(120);
+		assert.match(line, /sub 4\.0k tok/, line);
+		assert.doesNotMatch(line, /sub 13k/, line);
+
+		await harness.command("stats");
+		assert.match(harness.notifications.at(-1) ?? "", /children {2}4\.0k tok\s+1 subagent\b/);
+	});
+
+	it("ignores pi-subflow notices and usage from another session", async () => {
+		const harness = await startedHarness();
+		settleStartup(harness);
+		harness.busEmit("pi-subflow:usage", usage("wf-2", "ask-a", 9000, { sessionId: "session-2" }));
+		assert.doesNotMatch(harness.line(120), /sub /, harness.line(120));
+
+		// Another session's readiness notice asks for nothing either.
+		const requests = harness.subflowRequests.length;
+		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-2", capabilities: {} });
+		assert.equal(harness.subflowRequests.length, requests);
+
+		// This session's own report still counts this session's asks.
+		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-1", capabilities: {} });
+		harness.answerSubflowCost(subflowReport([ask("wf-1", "ask-b", 4000)]));
+		assert.match(harness.line(120), /sub 4\.0k tok/, harness.line(120));
+	});
+
+	it("marks the total a lower bound when pi-subflow could not read an ask", async () => {
+		const harness = await startedHarness();
+		harness.answerSubflowCost(subflowReport([ask("wf-1", "ask-a", 4000)], 1));
+		assert.match(harness.line(120), /sub 4\.0k\+ tok/, harness.line(120));
+	});
+
+	it("survives a malformed reply and an unanswered request", async () => {
+		const harness = await startedHarness();
+		settleStartup(harness);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 3000));
+		assert.match(harness.line(120), /sub 3\.0k tok/, harness.line(120));
+
+		// A job-view change asks again; a reply that carries no list is not a report.
+		harness.busEmit("pi-subflow:jobs-changed", { version: 1, sessionId: "session-1" });
+		harness.answerSubflowCost({ children: "many" });
+		assert.match(harness.line(120), /sub 3\.0k tok/, harness.line(120));
+
+		// A request nobody answers keeps its slot and changes nothing; the live
+		// view it is no part of keeps moving.
+		const requests = harness.subflowRequests.length;
+		harness.busEmit("pi-subflow:jobs-changed", { version: 1, sessionId: "session-1" });
+		assert.equal(harness.subflowRequests.length, requests + 1);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 4000));
+		assert.match(harness.line(120), /sub 4\.0k tok/, harness.line(120));
 	});
 });

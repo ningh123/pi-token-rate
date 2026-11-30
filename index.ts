@@ -24,17 +24,18 @@
  * counted, but the window measures prefill and queueing rather than generation,
  * so they are reported on their own row and kept out of every rate.
  *
- * Subagent children (pi-subagents) stream to their own sessions, so their
- * output never reaches this session's events either. What is shown instead is
- * what pi-subagents exposes on the process event bus: the accounting of every
- * finished child, read at turn boundaries, combined with a live read of the
- * tokens each running child has produced — the same status its own widgets
- * draw. The reads are driven by notices rather than a cadence: pi-subagents
- * announces every change to its background job view, the parent's own
- * `subagent` tool call reports foreground progress as it streams, and a
- * quiet-period watcher keeps the old cadence only while children run and no
- * notice arrives. Both land on a segment of their own, never inside a rate,
- * for the same reason as a summary.
+ * Subagent children — pi-subagents' and pi-subflow's alike — stream to their
+ * own sessions, so their output never reaches this session's events either.
+ * What is shown instead is what each engine exposes on the process event bus,
+ * folded into one segment: the accounting of every finished child, read at
+ * turn boundaries, plus what each running child has produced so far. The two
+ * report in different ways. pi-subagents answers a status read with the fleet
+ * its own widgets draw, driven by notices rather than a cadence: its job-view
+ * changes, the parent's `subagent` tool call, and a quiet-period watcher while
+ * children run and nothing is heard. pi-subflow pushes a usage event after
+ * every child turn, and its readiness, child and job-view notices say when the
+ * settled account has moved. Either way the account lands on a segment of its
+ * own, never inside a rate, for the same reason as a summary.
  *
  * Commands, with the default bracketed:
  *   /token-rate                        toggle the display
@@ -78,12 +79,75 @@ const SUBAGENT_RPC_READY = "subagents:rpc:v1:ready";
 const SUBAGENT_RPC_REQUEST = "subagents:rpc:v1:request";
 const subagentRpcReply = (requestId: string) => `subagents:rpc:v1:reply:${requestId}`;
 
+/** pi-subflow's in-process RPC channels, which answer the same `cost` read. */
+const SUBFLOW_RPC_READY = "pi-subflow:rpc:v1:ready";
+const SUBFLOW_RPC_REQUEST = "pi-subflow:rpc:v1:request";
+const subflowRpcReply = (requestId: string) => `pi-subflow:rpc:v1:reply:${requestId}`;
+
+/**
+ * pi-subflow's event channels. `usage` carries one ask's cumulative usage after
+ * every child turn and once at finish; `ready` is its readiness notice, and
+ * `child` and `jobs-changed` say that an ask or the active set changed.
+ */
+const SUBFLOW_READY = "pi-subflow:ready";
+const SUBFLOW_USAGE = "pi-subflow:usage";
+const SUBFLOW_CHILD = "pi-subflow:child";
+const SUBFLOW_JOBS_CHANGED = "pi-subflow:jobs-changed";
+
+/** The engines whose child sessions this extension accounts for. */
+type ChildSourceName = "pi-subagents" | "pi-subflow";
+
+/**
+ * One engine whose children are counted. The engines publish on their own
+ * channels and settle their asks under their own identities, so everything that
+ * differs between them belongs to a source, while the line and the report see
+ * one merged account.
+ */
+interface ChildSource {
+	/** Prefixes every key this source contributes, so the two can never collide. */
+	readonly name: ChildSourceName;
+	/** The channel a `cost` request goes out on, and the one its reply arrives on. */
+	readonly rpc: { readonly request: string; reply(requestId: string): string };
+	/** Read one `cost` reply into this source's entries, or undefined when it cannot be read. */
+	readCost(data: unknown): CostChildUsage | undefined;
+}
+
+/** What is held for one source while the session runs. */
+interface SourceUsage {
+	/** True while a cost request is out, so the next boundary does not stack one. */
+	costOut: boolean;
+	/** Bumped when a reply must be discarded: a superseding request or a fresh session. */
+	generation: number;
+	/** The latest settled account, replaced wholesale by every report. */
+	cost: CostChildUsage | undefined;
+	/** Live totals the source itself reports, by key. */
+	live: Map<string, ChildUsageEntry>;
+}
+
+/** pi-subagents: cost accounting plus a fleet view polled on its notices. */
+const SUBAGENTS: ChildSource = {
+	name: "pi-subagents",
+	rpc: { request: SUBAGENT_RPC_REQUEST, reply: subagentRpcReply },
+	readCost: parseSubagentCostReport,
+};
+
+/** pi-subflow: the same cost accounting, with live totals pushed per ask. */
+const SUBFLOW: ChildSource = {
+	name: "pi-subflow",
+	rpc: { request: SUBFLOW_RPC_REQUEST, reply: subflowRpcReply },
+	readCost: parseSubflowCostReport,
+};
+
+/** Every source, in the order the line and the report add them up. */
+const CHILD_SOURCES: readonly ChildSource[] = [SUBAGENTS, SUBFLOW];
+
 /**
  * Longest wait for a cost reply before the request is given up as unanswered.
  *
- * The report walks session entries and run artifacts on disk, so the wait is
- * generous rather than fast; an unanswered request costs nothing but a timer,
- * because the next turn boundary asks again.
+ * pi-subagents' report walks session entries and run artifacts on disk, so the
+ * wait is generous rather than fast; pi-subflow answers from memory. An
+ * unanswered request costs nothing but a timer, because the next turn boundary
+ * asks again.
  */
 const COST_TIMEOUT_MS = 3000;
 
@@ -135,6 +199,9 @@ const AGGREGATE_FLEET_AGENTS = new Set(["workflow", "chain", "parallel"]);
 
 /** Run and step states that mean the child is still producing, or about to. */
 const ACTIVE_RUN_STATES = new Set(["running", "queued", "pending"]);
+
+/** pi-subflow states in which an ask is settled: its usage is final. */
+const SETTLED_ASK_STATES = new Set(["done", "failed", "cancelled", "replayed", "cached"]);
 
 /** One measured message as stored in the session. */
 interface RateRecordEntry {
@@ -349,7 +416,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	}
 
 	/**
-	 * One request on pi-subagents' in-process RPC bridge.
+	 * One request on a source's in-process RPC bridge.
 	 *
 	 * The bridge is another extension: a reply can be malformed, late, or never
 	 * come, so every request carries its own timeout, runs its callback exactly
@@ -357,7 +424,8 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	 * not — and releases its subscription either way. The timer is unref'd so a
 	 * request that outlives the process's other work cannot keep it alive.
 	 */
-	function requestSubagentRpc(
+	function requestRpc(
+		rpc: ChildSource["rpc"],
 		method: string,
 		params: Record<string, unknown> | undefined,
 		timeoutMs: number,
@@ -367,7 +435,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		if (!bus) return;
 		const requestId = randomUUID();
 		let settled = false;
-		const unsubscribe = bus.on(subagentRpcReply(requestId), (raw) => {
+		const unsubscribe = bus.on(rpc.reply(requestId), (raw) => {
 			finish(isRecord(raw) && raw.success === true ? raw.data : undefined);
 		});
 		const timer = setTimeout(() => finish(undefined), timeoutMs);
@@ -379,30 +447,39 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 			unsubscribe();
 			onData(data);
 		}
-		bus.emit(
-			SUBAGENT_RPC_REQUEST,
-			params === undefined ? { version: 1, requestId, method } : { version: 1, requestId, method, params },
-		);
+		bus.emit(rpc.request, params === undefined ? { version: 1, requestId, method } : { version: 1, requestId, method, params });
 	}
 
-	/** The promise shape of {@link requestSubagentRpc}, for chained reads. */
-	function requestSubagentRpcData(
+	/** The promise shape of {@link requestRpc}, for chained reads. */
+	function requestRpcData(
+		rpc: ChildSource["rpc"],
 		method: string,
 		params: Record<string, unknown> | undefined,
 		timeoutMs: number,
 	): Promise<unknown> {
-		return new Promise((resolve) => requestSubagentRpc(method, params, timeoutMs, resolve));
+		return new Promise((resolve) => requestRpc(rpc, method, params, timeoutMs, resolve));
 	}
 
-	/** Whether a cost request is out, and which one its replies must be for. */
-	let costOut = false;
-	let costGeneration = 0;
+	/** What each source has reported about this session. */
+	const sourceUsage: Record<ChildSourceName, SourceUsage> = {
+		"pi-subagents": { costOut: false, generation: 0, cost: undefined, live: new Map() },
+		"pi-subflow": { costOut: false, generation: 0, cost: undefined, live: new Map() },
+	};
 
-	/** Finalized child accounting from the latest cost report a reply carried. */
-	let costChildren: CostChildUsage | undefined;
+	/** Running children as pi-subagents' latest live read reported them, by key. */
+	const liveChildren = sourceUsage["pi-subagents"].live;
 
-	/** Running children as the latest live read reported them, by source key. */
-	const liveChildren = new Map<string, ChildUsageEntry>();
+	/** Live totals pi-subflow's usage events report, by key. */
+	const subflowLive = sourceUsage["pi-subflow"].live;
+
+	/**
+	 * The asks the latest pi-subflow report counted. A last usage event that
+	 * lands after that report must not add one of them a second time.
+	 */
+	const countedAsks = new Set<string>();
+
+	/** True when a settled ask already has a report queued for the next microtask. */
+	let subflowReadQueued = false;
 
 	/**
 	 * Children that left the live view with no completion notice behind them,
@@ -452,41 +529,94 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	 */
 	let liveUnsupported = false;
 
-	/** Fold the three sources into the segment the line draws. */
+	/** Forget every settled account, and make a reply still in flight a no-op. */
+	function resetCostUsage(): void {
+		for (const source of CHILD_SOURCES) {
+			const usage = sourceUsage[source.name];
+			usage.costOut = false;
+			usage.generation++;
+			usage.cost = undefined;
+		}
+	}
+
+	/**
+	 * The settled account of every source as one report, or undefined when no
+	 * source has one. A source that answered with an empty account still
+	 * contributes its unresolved count, which is what makes a total a lower bound.
+	 */
+	function settledChildUsage(): CostChildUsage | undefined {
+		const entries: ChildUsageEntry[] = [];
+		let unresolved = 0;
+		for (const source of CHILD_SOURCES) {
+			const cost = sourceUsage[source.name].cost;
+			if (cost === undefined) continue;
+			entries.push(...cost.entries);
+			unresolved += cost.unresolved;
+		}
+		return entries.length === 0 && unresolved === 0 ? undefined : { entries, unresolved };
+	}
+
+	/**
+	 * Fold every source into the one segment the line draws.
+	 *
+	 * Settled children and live children are summed under source-prefixed keys,
+	 * and the children held from pi-subagents' fleet view keep their last total
+	 * until a report adopts them.
+	 */
 	function refreshChildSnapshot(): void {
-		const held = [...heldChildren.values()].filter((entry) => !liveChildren.has(entry.key));
-		state.model.setChildren(
-			mergeChildUsage(costChildren, { entries: [...liveChildren.values()], truncated: liveTruncated }, held),
-		);
+		const live = [...liveChildren.values(), ...subflowLive.values()];
+		const liveKeys = new Set(live.map((entry) => entry.key));
+		const held = [...heldChildren.values()].filter((entry) => !liveKeys.has(entry.key));
+		state.model.setChildren(mergeChildUsage(settledChildUsage(), { entries: live, truncated: liveTruncated }, held));
 		render(true);
 	}
 
 	/**
-	 * Ask pi-subagents for this session's parent-plus-child token accounting.
+	 * Let a report take over the children it counts.
+	 *
+	 * A pi-subagents report replaces the accounting outright, so the children
+	 * the live view held are counted now and their held totals go. pi-subflow
+	 * reports per ask, so only the asks it lists leave the live view — the total
+	 * is the report's now — and a last event for one of them cannot add it back.
+	 */
+	function adoptSettled(source: ChildSource, report: CostChildUsage): void {
+		if (source === SUBAGENTS) {
+			heldChildren.clear();
+			return;
+		}
+		countedAsks.clear();
+		for (const entry of report.entries) {
+			countedAsks.add(entry.key);
+			subflowLive.delete(entry.key);
+		}
+	}
+
+	/**
+	 * Ask one source for this session's child accounting.
 	 *
 	 * A child is its own pi session, so nothing about it streams to this
 	 * extension: the cost report is the supported accounting view, and it is
-	 * read on turn boundaries and completions rather than on a timer, exactly
-	 * as its contract asks. A report supersedes everything the live view held:
-	 * the children it counts are finished and authoritative now, and whatever
-	 * was held from the live view belonged to children it would have counted.
-	 * An unanswered request — pi-subagents not installed, or not ready yet —
-	 * simply tries again at the next boundary.
+	 * read on turn boundaries and completions rather than on a timer, exactly as
+	 * each engine's contract asks. A report supersedes everything its source
+	 * held: the children it counts are finished and authoritative now. An
+	 * unanswered request — the engine not installed, or not ready yet — simply
+	 * tries again at the next boundary or notice.
 	 */
-	function requestChildUsage(force = false): void {
+	function requestChildUsage(source: ChildSource, force = false): void {
 		if (!pi.events) return;
-		if (costOut && !force) return;
-		const generation = ++costGeneration;
-		costOut = true;
-		requestSubagentRpc("cost", undefined, COST_TIMEOUT_MS, (data) => {
+		const usage = sourceUsage[source.name];
+		if (usage.costOut && !force) return;
+		const generation = ++usage.generation;
+		usage.costOut = true;
+		requestRpc(source.rpc, "cost", undefined, COST_TIMEOUT_MS, (data) => {
 			// A superseded request keeps quiet: its replacement owns the
 			// outstanding slot and the accounting that will land in it.
-			if (generation !== costGeneration) return;
-			costOut = false;
-			const report = parseChildUsageReport(data);
+			if (generation !== usage.generation) return;
+			usage.costOut = false;
+			const report = source.readCost(data);
 			if (report === undefined) return;
-			costChildren = report;
-			heldChildren.clear();
+			usage.cost = report;
+			adoptSettled(source, report);
 			refreshChildSnapshot();
 		});
 	}
@@ -576,7 +706,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	 * mid-workflow, and is held at its last total until a report adopts it.
 	 */
 	async function pollLiveChildren(generation: number): Promise<void> {
-		const data = await requestSubagentRpcData("status", {}, STATUS_TIMEOUT_MS);
+		const data = await requestRpcData(SUBAGENTS.rpc, "status", {}, STATUS_TIMEOUT_MS);
 		if (generation !== liveGeneration) return;
 		const fleet = parseFleetView(isRecord(data) ? data.fleet : undefined, isRecord(data) ? data.asyncSnapshot : undefined);
 		if (fleet === undefined) {
@@ -588,7 +718,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		}
 		const entries = fleet.entries;
 		for (const workflowRunId of fleet.workflowRuns) {
-			const steps = await requestSubagentRpcData("status", { id: workflowRunId }, STATUS_TIMEOUT_MS);
+			const steps = await requestRpcData(SUBAGENTS.rpc, "status", { id: workflowRunId }, STATUS_TIMEOUT_MS);
 			if (generation !== liveGeneration) return;
 			entries.push(...workflowStepEntries(workflowRunId, steps));
 		}
@@ -611,7 +741,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		if (fleet.totalActive > 0 || openSubagentCalls > 0) armLiveWatchdog();
 	}
 
-	/** Drop the scheduled live read and everything the live view held. */
+	/** Drop the scheduled live read and everything the live views held. */
 	function resetLiveUsage(): void {
 		liveGeneration++;
 		if (livePollTimer !== undefined) {
@@ -619,6 +749,8 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 			livePollTimer = undefined;
 		}
 		liveChildren.clear();
+		subflowLive.clear();
+		countedAsks.clear();
 		heldChildren.clear();
 		liveTruncated = false;
 		completionNoticeSincePoll = false;
@@ -627,13 +759,59 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	}
 
 	/**
-	 * Listen for pi-subagents' readiness notice, which also arrives after a
-	 * `/reload` of either extension. The subscription outlives session switches,
-	 * so it is re-armed rather than stacked: `session_start` fires for every
-	 * session the process opens. The change notices are subscribed here too:
-	 * they are what starts and stops the live reads.
+	 * Whether a pi-subflow notice belongs to the session this extension is
+	 * measuring. A notice from another session is not this session's child; one
+	 * that names no session is read as this session's, because the bus carries
+	 * writable data rather than a schema.
 	 */
-	function subscribeSubagentRpc(): void {
+	function fromThisSession(data: unknown): data is Record<string, unknown> {
+		const sessionId = state.ctx?.sessionManager.getSessionId();
+		if (sessionId === undefined || !isRecord(data)) return false;
+		return data.sessionId === undefined || data.sessionId === sessionId;
+	}
+
+	/**
+	 * Keep one pi-subflow ask's live total.
+	 *
+	 * The event carries the ask's cumulative usage after every child turn and
+	 * once at finish, so it replaces whatever the ask reported before instead of
+	 * adding to it. The key carries the ask as well as its run, because one run
+	 * settles many asks, and the source prefix keeps the two engines apart. A
+	 * replay or a cache hit consumed nothing: it leaves the live view rather
+	 * than entering it, and a report that already counts the ask is the newer
+	 * word, so a last event cannot add it a second time.
+	 */
+	function trackSubflowUsage(data: unknown): void {
+		if (!fromThisSession(data)) return;
+		const key = subflowAskKey(data.runId, data.askId);
+		if (key === undefined || countedAsks.has(key)) return;
+		if (data.billed !== true) {
+			if (subflowLive.delete(key)) refreshChildSnapshot();
+			return;
+		}
+		const usage = isRecord(data.usage) ? data.usage : undefined;
+		subflowLive.set(key, {
+			key,
+			output: usageField(usage, "output"),
+			input: usageField(usage, "input"),
+			cacheRead: usageField(usage, "cacheRead"),
+		});
+		refreshChildSnapshot();
+	}
+
+	/**
+	 * Listen for the notices of both engines, which also arrive after a `/reload`
+	 * of either extension. The subscriptions outlive session switches, so they
+	 * are re-armed rather than stacked: `session_start` fires for every session
+	 * the process opens.
+	 *
+	 * pi-subagents' notices start and stop the live reads, and its readiness
+	 * notice asks for the accounting again. pi-subflow pushes its live usage with
+	 * the events themselves, so its notices only say when the settled account
+	 * has moved: readiness and a settled ask ask at once, while a changed job view
+	 * asks only when no request is already outstanding.
+	 */
+	function subscribeChildSources(): void {
 		const bus = pi.events;
 		if (!bus) return;
 		for (const unsubscribe of state.busSubscriptions.splice(0)) unsubscribe();
@@ -642,7 +820,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 				// A reloaded bridge may be a newer pi-subagents than the one that
 				// answered before, so the fleet view deserves a second chance.
 				liveUnsupported = false;
-				requestChildUsage(true);
+				requestChildUsage(SUBAGENTS, true);
 			}),
 		);
 		state.busSubscriptions.push(bus.on(SUBAGENT_ASYNC_STARTED, () => triggerLiveRead(true)));
@@ -652,7 +830,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 				// still be going: force the report so the child changes hands
 				// without a dip or a double count, and keep reading the rest.
 				completionNoticeSincePoll = true;
-				requestChildUsage(true);
+				requestChildUsage(SUBAGENTS, true);
 				triggerLiveRead(true);
 			}),
 		);
@@ -662,6 +840,34 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 				// run started, moved on, produced tokens, or finished — which is the
 				// whole reason a cadence existed: read because something changed.
 				triggerLiveRead();
+			}),
+		);
+		const subflowReady = (data: unknown) => {
+			if (fromThisSession(data)) requestChildUsage(SUBFLOW, true);
+		};
+		// The event surface announces readiness, and so does the RPC server: a
+		// consumer that loaded after either notice still has the other.
+		state.busSubscriptions.push(bus.on(SUBFLOW_READY, subflowReady));
+		state.busSubscriptions.push(bus.on(SUBFLOW_RPC_READY, subflowReady));
+		state.busSubscriptions.push(bus.on(SUBFLOW_USAGE, trackSubflowUsage));
+		state.busSubscriptions.push(
+			bus.on(SUBFLOW_CHILD, (data) => {
+				// An ask that settled is the moment its usage becomes final. The read
+				// waits a microtask: the engine announces the settle just before it
+				// writes the row the report counts. Every settle of the tick shares
+				// that one read, because the report is computed after all of them.
+				if (!fromThisSession(data) || !SETTLED_ASK_STATES.has(String(data.state))) return;
+				if (subflowReadQueued) return;
+				subflowReadQueued = true;
+				queueMicrotask(() => {
+					subflowReadQueued = false;
+					requestChildUsage(SUBFLOW, true);
+				});
+			}),
+		);
+		state.busSubscriptions.push(
+			bus.on(SUBFLOW_JOBS_CHANGED, (data) => {
+				if (fromThisSession(data)) requestChildUsage(SUBFLOW);
 			}),
 		);
 	}
@@ -690,8 +896,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		// in this one.
 		resetLiveUsage();
 		liveUnsupported = false;
-		costChildren = undefined;
-		costGeneration++;
+		resetCostUsage();
 		// Seed from this session's own history, so statistics cover the whole
 		// session instead of only the part observed since the last load.
 		const model = new SessionRateModel();
@@ -702,12 +907,13 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		setModel(model);
 		state.lastRenderAt = 0;
 		render(true);
-		// The bus subscription is process-wide but the model is per session, so it
-		// is re-armed here and a fresh report is asked for: pi-subagents may have
-		// loaded before or after this extension, and its report walks whatever
-		// branch is current, which also restores the numbers after a `/reload`.
-		subscribeSubagentRpc();
-		requestChildUsage();
+		// The bus subscriptions are process-wide but the model is per session, so
+		// they are re-armed here and a fresh report is asked of each engine: either
+		// may have loaded before or after this extension, and its report walks
+		// whatever branch is current, which also restores the numbers after a
+		// `/reload`.
+		subscribeChildSources();
+		for (const source of CHILD_SOURCES) requestChildUsage(source);
 	});
 
 	pi.on("turn_start", async () => {
@@ -787,7 +993,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		if (event.toolName === "subagent") {
 			openSubagentCalls = Math.max(0, openSubagentCalls - 1);
 			completionNoticeSincePoll = true;
-			requestChildUsage(true);
+			requestChildUsage(SUBAGENTS, true);
 			triggerLiveRead(true);
 		}
 		render(true);
@@ -839,7 +1045,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		state.model.observe(Date.now());
 		// A settled agent is the turn boundary the cost report asks to be read on:
 		// children that finished during the turn are counted without a timer.
-		requestChildUsage();
+		for (const source of CHILD_SOURCES) requestChildUsage(source);
 		render(true);
 	});
 
@@ -852,7 +1058,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		state.ctx = undefined;
 		// A reply in flight belongs to a session that is over; the bump makes it
 		// a no-op wherever it lands.
-		costGeneration++;
+		resetCostUsage();
 		resetLiveUsage();
 		for (const unsubscribe of state.busSubscriptions.splice(0)) unsubscribe();
 	});
@@ -1114,24 +1320,25 @@ function nonNegativeNumber(value: unknown): number | undefined {
 
 /**
  * One field of a usage block, defaulting to zero rather than rejecting the
- * report: a field pi-subagents did not write is an absence, not a corruption.
+ * report: a field an engine did not write is an absence, not a corruption.
  */
 function usageField(block: Record<string, unknown> | undefined, field: string): number {
 	return nonNegativeNumber(block?.[field]) ?? 0;
 }
 
 /**
- * Finalized child accounting read out of a `cost` reply's data.
+ * Finalized child accounting read out of pi-subagents' `cost` reply.
  *
  * The reply is data from another extension on the process event bus, so it is
  * validated the way session entries are: a report that cannot be identified is
  * not one this version knows how to count, and undefined means exactly that —
  * an account with nothing in it is a valid, empty report, so the segment can
  * drop what a branch switch made stale. Each child is keyed by what identifies
- * it best, so the entries stay one child each however the report labeled them.
- * A report that predates per-child entries is read as one aggregate entry.
+ * it best under the source's prefix, so the entries stay one child each and
+ * can never collide with another engine's. A report that predates per-child
+ * entries is read as one aggregate entry.
  */
-function parseChildUsageReport(data: unknown): CostChildUsage | undefined {
+function parseSubagentCostReport(data: unknown): CostChildUsage | undefined {
 	if (!isRecord(data)) return undefined;
 	const unresolved = nonNegativeNumber(data.unresolvedAsyncChildren) ?? 0;
 	if (Array.isArray(data.children)) {
@@ -1141,10 +1348,10 @@ function parseChildUsageReport(data: unknown): CostChildUsage | undefined {
 			const usage = isRecord(child.usage) ? child.usage : undefined;
 			const key =
 				typeof child.runId === "string" && child.runId
-					? `cost:run:${child.runId}`
+					? `pi-subagents:cost:run:${child.runId}`
 					: typeof child.sessionFile === "string" && child.sessionFile
-						? `cost:session:${child.sessionFile}`
-						: `cost:child:${index}`;
+						? `pi-subagents:cost:session:${child.sessionFile}`
+						: `pi-subagents:cost:child:${index}`;
 			entries.push({
 				key,
 				output: usageField(usage, "output"),
@@ -1160,10 +1367,59 @@ function parseChildUsageReport(data: unknown): CostChildUsage | undefined {
 	if (output === undefined) return undefined;
 	return {
 		entries: [
-			{ key: "cost:total", output, input: usageField(childTotal, "input"), cacheRead: usageField(childTotal, "cacheRead") },
+			{
+				key: "pi-subagents:cost:total",
+				output,
+				input: usageField(childTotal, "input"),
+				cacheRead: usageField(childTotal, "cacheRead"),
+			},
 		],
 		unresolved,
 	};
+}
+
+/**
+ * The key of one pi-subflow ask: the source prefix, then its run and its id,
+ * which no separator of theirs can blur. `undefined` when both are not named.
+ */
+function subflowAskKey(runId: unknown, askId: unknown): string | undefined {
+	if (typeof runId !== "string" || !runId || typeof askId !== "string" || !askId) return undefined;
+	return `pi-subflow:ask:${JSON.stringify([runId, askId])}`;
+}
+
+/**
+ * Finalized child accounting read out of pi-subflow's `cost` reply.
+ *
+ * pi-subflow settles many asks under one run, so a child is keyed by its ask
+ * as well as its run: a key per run would fold a workflow's asks into one
+ * child. The key is the one the live events use too, so a report retires the
+ * live total of exactly the asks it counts. Its `parent` total is ignored:
+ * this extension measures the parent session itself, and counting it here
+ * would double it. An ask that was replayed or cached is skipped as well: it
+ * consumed nothing now, so it is no child to count.
+ */
+function parseSubflowCostReport(data: unknown): CostChildUsage | undefined {
+	if (!isRecord(data) || !Array.isArray(data.children)) return undefined;
+	const entries: ChildUsageEntry[] = [];
+	for (const [index, child] of data.children.entries()) {
+		if (!isRecord(child)) continue;
+		// A replayed or cached ask was billed where it first ran, and the report
+		// zeroes its usage: it would inflate the child count with nothing to show.
+		if (child.billed === false) continue;
+		const usage = isRecord(child.usage) ? child.usage : undefined;
+		const key =
+			subflowAskKey(child.runId, child.askId) ??
+			(typeof child.sessionFile === "string" && child.sessionFile
+				? `pi-subflow:cost:session:${child.sessionFile}`
+				: `pi-subflow:cost:child:${index}`);
+		entries.push({
+			key,
+			output: usageField(usage, "output"),
+			input: usageField(usage, "input"),
+			cacheRead: usageField(usage, "cacheRead"),
+		});
+	}
+	return { entries, unresolved: nonNegativeNumber(data.unresolvedAsyncChildren) ?? 0 };
 }
 
 /** The fleet view of a status reply: the children that are still running. */
@@ -1198,7 +1454,7 @@ function parseFleetView(fleet: unknown, snapshot: unknown): FleetView | undefine
 		if (typeof entry.key !== "string" || !entry.key) continue;
 		const tokens = isRecord(entry.tokens) ? entry.tokens : undefined;
 		entries.push({
-			key: `fleet:${entry.key}`,
+			key: `pi-subagents:fleet:${entry.key}`,
 			output: usageField(tokens, "output"),
 			input: usageField(tokens, "input"),
 			// The fleet view carries no cache split; its input is the raw input.
@@ -1244,7 +1500,7 @@ function workflowStepEntries(runId: string, data: unknown): ChildUsageEntry[] {
 					? step.runId
 					: `step:${index}`;
 		entries.push({
-			key: `workflow:${runId}:${stepKey}`,
+			key: `pi-subagents:workflow:${runId}:${stepKey}`,
 			output: usageField(tokens, "output"),
 			input: usageField(tokens, "input"),
 			cacheRead: usageField(tokens, "cacheRead"),

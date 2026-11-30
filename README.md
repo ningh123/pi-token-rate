@@ -104,13 +104,17 @@ ends, the provider's figure replaces the estimate and recalibrates future ones.
   own row — that window is prefill and queueing, not generation — and kept out
   of `avg`, `peak`, and `spread`. Their tokens count towards the session total.
   A summary that never reports usage is not recorded.
-- **Subagents.** Children are separate pi sessions, so their output never
-  enters a rate: it is accounted by pi-subagents and shown as its own total.
-  Live totals are read when pi-subagents announces a change — its job-view
-  notice for background runs, the hosting `subagent` tool call's progress for
-  foreground ones — with a quiet-period watcher as the fallback, never a fixed
-  cadence. `sub 92k+ tok` marks a lower bound; without pi-subagents installed
-  the segment and the row never appear.
+- **Subagents.** Children of pi-subagents and pi-subflow are separate pi
+  sessions, so their output never enters a rate: it is accounted by the engine
+  that ran them and shown as one total. pi-subagents' live totals are read when
+  it announces a change — its job-view notice for background runs, the hosting
+  `subagent` tool call's progress for foreground ones — with a quiet-period
+  watcher as the fallback, never a fixed cadence. pi-subflow pushes a usage
+  event after every child turn, and its readiness, child, and job-view notices
+  say when the settled account has moved. Both engines are kept apart by
+  source-prefixed keys and summed, so a session that uses both shows both.
+  `sub 92k+ tok` marks a lower bound; without either engine installed the
+  segment and the row never appear.
 
 ## License
 

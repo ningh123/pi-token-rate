@@ -232,12 +232,12 @@ export type SummaryKind = "compaction" | "branch-summary";
  * Cumulative usage of the subagent children this session has run.
  *
  * A child is its own pi session: its messages never reach this session's event
- * bus, so nothing about it can be measured while it runs. What pi-subagents
- * reports instead is accounting — the tokens every finished child consumed,
- * reconciled at a turn boundary — now combined with a live view of the tokens
- * each running child has produced, read from the status pi-subagents keeps for
- * its own widgets. Either way this is a snapshot rather than a record: it has
- * no window, and no rate can be derived from it.
+ * bus, so nothing about it can be measured while it runs. What the engines
+ * report instead is accounting — the tokens every finished child consumed,
+ * reconciled at a turn boundary — combined with a live view of the tokens each
+ * running child has produced: pi-subagents' status read or pi-subflow's usage
+ * event. Either way this is a snapshot rather than a record: it has no window,
+ * and no rate can be derived from it.
  */
 export interface ChildUsageSnapshot {
 	/** Cumulative output tokens across every counted child. */
@@ -282,13 +282,14 @@ export interface LiveChildUsage {
  * Combine finalized cost accounting with the live view of running children.
  *
  * The two sources are disjoint by construction rather than by key: `cost`
- * counts a child once its metadata is written at completion, while the live
- * view carries exactly the children pi-subagents still reports as running, so
- * the union is a sum. A child that leaves the live view before `cost` has
- * counted it — the poll noticed the completion, the boundary report has not
- * arrived yet — is passed as `held` and keeps its last live total until the
- * next report replaces the whole accounting. A held key that reappears live
- * drops its held copy, so the same child cannot be summed twice while it runs.
+ * counts a child once it has settled, while the live view carries the children
+ * an engine still reports as running, so the union is a sum. A pi-subflow
+ * report also retires the live entry of every ask it counts. A child that
+ * leaves pi-subagents' live view before `cost` has counted it — the poll
+ * noticed the completion, the boundary report has not arrived yet — is passed
+ * as `held` and keeps its last live total until the next report replaces the
+ * whole accounting. A held key that reappears live drops its held copy, so the
+ * same child cannot be summed twice while it runs.
  *
  * Returns undefined when the union is empty and nothing is unresolved: a
  * session that ran no children draws no segment at all.

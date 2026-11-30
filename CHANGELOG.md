@@ -6,6 +6,21 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- pi-subflow children are counted beside pi-subagents'. A pi-subflow ask is its
+  own pi session too, so its output never streams here: the meter now reads the
+  engine's `cost` accounting on `pi-subflow:rpc:v1:request` and its live usage
+  on `pi-subflow:usage`, replaces each ask's cumulative total under a key of
+  its run and its ask (one run settles many asks), and sums both engines into
+  the one `sub 92k tok` segment and the one `children` row. The report's
+  `parent` total is ignored, because this session already measures its own
+  turns, and an event from another session is ignored as well. Readiness and
+  the settled-ask and job-view notices drive the settled reads; live usage is
+  pushed after every child turn, so nothing is polled. A replayed or cached
+  ask is never counted, live or from the report, and a report that already
+  counts an ask keeps a later usage event from adding it again.
+
 ## [0.3.2] - 2026-10-29
 
 ### Changed
