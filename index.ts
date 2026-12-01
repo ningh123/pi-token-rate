@@ -34,8 +34,13 @@
  * changes, the parent's `subagent` tool call, and a quiet-period watcher while
  * children run and nothing is heard. pi-subflow pushes a usage event after
  * every child turn, and its readiness, child and job-view notices say when the
- * settled account has moved. Either way the account lands on a segment of its
- * own, never inside a rate, for the same reason as a summary.
+ * settled account has moved. The growth of the running children is fed into
+ * the one live series, so the headline rate and the trace measure everything
+ * the session is paying for, while the `sub` segment carries their cumulative
+ * account. A child reports at its turn boundaries rather than per delta, so its
+ * growth lands in steps: a rate that still holds some of it, or one held while a
+ * running child has gone quiet, is shown with `~`. The settled report is
+ * accounting, not throughput, and never moves the rate.
  *
  * Commands, with the default bracketed:
  *   /token-rate                        toggle the display
@@ -73,6 +78,15 @@ const WIDGET_KEY = "token-rate-spark";
 
 /** Minimum interval between renders while streaming. */
 const RENDER_INTERVAL_MS = 80;
+
+/**
+ * How often a running child's rate is advanced while the child says nothing.
+ *
+ * A child reports at its step boundaries, so a tool run or one long generation
+ * leaves the number exactly where the last report put it. That reads as a live
+ * reading of the present, which is what a tick of this length prevents.
+ */
+const CHILD_TICK_MS = 500;
 
 /** pi-subagents' in-process RPC channels, used to read child-subagent usage. */
 const SUBAGENT_RPC_READY = "subagents:rpc:v1:ready";
@@ -330,14 +344,19 @@ export interface LiveReadTiming {
 	liveCoalesceMs?: number;
 	/** Quiet stretch while children run before the live view is read again anyway. */
 	liveWatchdogMs?: number;
+	/** Silence from a running child after which the rate is advanced as stale. */
+	childStaleMs?: number;
+	/** How often that advance runs while the child stays silent. */
+	childTickMs?: number;
 }
 
 export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {}) {
 	const liveCoalesceMs = timing.liveCoalesceMs ?? LIVE_COALESCE_MS;
 	const liveWatchdogMs = timing.liveWatchdogMs ?? LIVE_WATCHDOG_MS;
+	const childTickMs = timing.childTickMs ?? CHILD_TICK_MS;
 	// The view and the model are the same objects for the whole session: the
 	// widget reads the view on every frame, so replacing the model replaces both.
-	const model = new SessionRateModel();
+	const model = new SessionRateModel({ childStaleMs: timing.childStaleMs });
 	const state: SessionState = {
 		prefs: { ...DEFAULT_PREFS },
 		model,
@@ -482,6 +501,32 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	let subflowReadQueued = false;
 
 	/**
+	 * The asks pi-subflow says are still going, by child key.
+	 *
+	 * The live map holds only asks that have reported a total, and an ask that is
+	 * queued, or whose first turn has not ended, has reported nothing yet.
+	 * pi-subflow names those asks in its child notices, so this set is what lets
+	 * the count include them: a child that runs and says nothing is exactly what
+	 * the stale mark and the sinking clock exist for.
+	 */
+	const subflowRunning = new Set<string>();
+
+	/**
+	 * What each child last reported into the live rate.
+	 *
+	 * A child's total is cumulative, so the growth of its entry is what it
+	 * produced since the previous report, and `at` is when that report arrived:
+	 * the interval between the two is the only time its engine can attribute the
+	 * growth to. Keys are kept after a child leaves the live view, because an ask
+	 * that comes back for a second attempt keeps its identity, so its next report
+	 * must continue from the last total rather than replay it. A key's first total
+	 * is only a baseline — it may describe work done before this meter started
+	 * watching, or a total pi-subflow first reported mid-run — so it is never fed
+	 * as throughput.
+	 */
+	const childRateSeen = new Map<string, { output: number; at: number }>();
+
+	/**
 	 * Children that left the live view with no completion notice behind them,
 	 * by the same key — a child that finishes mid-workflow, picked up by the
 	 * next report rather than any event. Their last live total is held so the
@@ -507,6 +552,9 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 
 	/** The scheduled quiet-period watcher, when one is armed. */
 	let livePollTimer: ReturnType<typeof setTimeout> | undefined;
+
+	/** The scheduled tick that advances a silent child's rate, when one is armed. */
+	let childTickTimer: ReturnType<typeof setTimeout> | undefined;
 
 	/** Guards against a second read starting while one is out. */
 	let livePollInFlight = false;
@@ -561,14 +609,116 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	 *
 	 * Settled children and live children are summed under source-prefixed keys,
 	 * and the children held from pi-subagents' fleet view keep their last total
-	 * until a report adopts them.
+	 * until a report adopts them. The growth of the live entries also moves the
+	 * headline, so the one rate measures what everything the session is paying
+	 * for is producing.
 	 */
 	function refreshChildSnapshot(): void {
 		const live = [...liveChildren.values(), ...subflowLive.values()];
 		const liveKeys = new Set(live.map((entry) => entry.key));
 		const held = [...heldChildren.values()].filter((entry) => !liveKeys.has(entry.key));
 		state.model.setChildren(mergeChildUsage(settledChildUsage(), { entries: live, truncated: liveTruncated }, held));
+		// Every running child is a source that may fall silent, and pi-subflow names
+		// its asks before they report: the union of the live map and the running set
+		// is what lets a queued ask, or a first turn that has not ended, hold the
+		// clock. The count is taken with the clock, so a child that appears has a
+		// reference before its first total arrives.
+		const now = Date.now();
+		const subflowCount = new Set([...subflowLive.keys(), ...subflowRunning]).size;
+		state.model.setLiveChildren(liveChildren.size + subflowCount, now);
+		feedChildRate(live, now);
+		armChildRate();
 		render(true);
+	}
+
+	/**
+	 * Let a child's growth move the live rate.
+	 *
+	 * Only the live views feed this: the settled report is accounting of children
+	 * that already finished — possibly long ago, and read again after a reload —
+	 * so adding its totals to the live series would show a burst nobody produced.
+	 * A key's first total becomes the baseline rather than a delta for the same
+	 * reason: this meter may have started watching in the middle of that child, and
+	 * pi-subflow reports a resumed run's total at its first sighting as well, so a
+	 * first notice can already carry what the ask has spent. The report still owns
+	 * the cumulative `sub` total; the rate only ever counts output this instance
+	 * watched arrive.
+	 *
+	 * Each growth is handed over with the interval it covers — this ask's own time
+	 * between two reports — so a turn is measured over the time it took rather than
+	 * over the meter's clock.
+	 */
+	function feedChildRate(live: readonly ChildUsageEntry[], now: number): void {
+		for (const entry of live) {
+			const before = childRateSeen.get(entry.key);
+			if (before === undefined) {
+				// A first total is what the child had already spent: a baseline, never
+				// throughput this instance watched arrive.
+				childRateSeen.set(entry.key, { output: entry.output, at: now });
+				continue;
+			}
+			if (entry.output < before.output) {
+				// A total that fell back is not output unproduced: pi-subflow restarts the
+				// total of an ask that a stop cancelled and a resume runs again under the
+				// same run and ask id, so the new total is the baseline that attempt grows
+				// from. Holding the old one would leave the re-run unfed until it caught up.
+				childRateSeen.set(entry.key, { output: entry.output, at: now });
+				continue;
+			}
+			if (entry.output === before.output) continue;
+			const produced = entry.output - before.output;
+			childRateSeen.set(entry.key, { output: entry.output, at: now });
+			state.model.addChildTokens(produced, now, now - before.at);
+		}
+	}
+
+	/**
+	 * Keep the line from hanging while children run and say nothing.
+	 *
+	 * Nothing between two child reports can move the smoothed rate, and the model
+	 * never advances its own clock, so the number sits exactly where the last
+	 * report left it — for a tool run, for one long generation, or for an ask that
+	 * is still queued — minutes at a time. Advancing the clock on a timer lets it
+	 * sink instead, and the `~` the rate carries while it is stale says the sink is
+	 * a lack of news rather than a measurement of the present.
+	 */
+	function tickChildRate(): void {
+		childTickTimer = undefined;
+		// No child is left to fall silent: nothing here can move the number.
+		if (!state.model.isWaitingOnChildren()) return;
+		const now = Date.now();
+		// A report landed inside the window: the number is fresh again, so this tick
+		// has nothing to sink, and the next one waits for the window to pass.
+		if (state.model.isChildRateStale(now)) {
+			state.model.observe(now);
+			render(true);
+		}
+		armChildRate();
+	}
+
+	/**
+	 * Arm the tick while a child this instance heard from is still running.
+	 *
+	 * The tick is armed for as long as such a child runs rather than only once the
+	 * silence is long enough: the moment the window passes has to be noticed by
+	 * something, and between two child reports nothing else would notice it.
+	 */
+	function armChildRate(): void {
+		if (!state.model.isWaitingOnChildren()) {
+			// Nothing is left to fall silent: the window this tick waits out is gone.
+			stopChildRate();
+			return;
+		}
+		if (childTickTimer !== undefined) return;
+		childTickTimer = setTimeout(tickChildRate, childTickMs);
+		childTickTimer.unref?.();
+	}
+
+	/** Drop the tick, e.g. when no child is left to fall silent. */
+	function stopChildRate(): void {
+		if (childTickTimer === undefined) return;
+		clearTimeout(childTickTimer);
+		childTickTimer = undefined;
 	}
 
 	/**
@@ -613,6 +763,11 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 			// outstanding slot and the accounting that will land in it.
 			if (generation !== usage.generation) return;
 			usage.costOut = false;
+			// A report names the session it accounts for. Two runtimes of one engine can
+			// listen on the same request channel while a session is replaced, so a report
+			// of another session is not this session's accounting: adopting it would count
+			// a stranger's children and retire live asks it does not list.
+			if (fromAnotherSession(data)) return;
 			const report = source.readCost(data);
 			if (report === undefined) return;
 			usage.cost = report;
@@ -744,14 +899,18 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	/** Drop the scheduled live read and everything the live views held. */
 	function resetLiveUsage(): void {
 		liveGeneration++;
+		stopChildRate();
 		if (livePollTimer !== undefined) {
 			clearTimeout(livePollTimer);
 			livePollTimer = undefined;
 		}
 		liveChildren.clear();
 		subflowLive.clear();
+		subflowRunning.clear();
 		countedAsks.clear();
 		heldChildren.clear();
+		childRateSeen.clear();
+		state.model.setLiveChildren(0);
 		liveTruncated = false;
 		completionNoticeSincePoll = false;
 		liveQueued = false;
@@ -764,10 +923,22 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	 * that names no session is read as this session's, because the bus carries
 	 * writable data rather than a schema.
 	 */
-	function fromThisSession(data: unknown): data is Record<string, unknown> {
+	/**
+	 * True when a payload names a session other than this one.
+	 *
+	 * Every pi-subflow event and every answer it sends carries the session it
+	 * belongs to. A payload that names none is treated as this session's: older
+	 * builds and the notices of a bare bus have nothing to compare.
+	 */
+	function fromAnotherSession(data: unknown): boolean {
 		const sessionId = state.ctx?.sessionManager.getSessionId();
 		if (sessionId === undefined || !isRecord(data)) return false;
-		return data.sessionId === undefined || data.sessionId === sessionId;
+		return data.sessionId !== undefined && data.sessionId !== sessionId;
+	}
+
+	function fromThisSession(data: unknown): data is Record<string, unknown> {
+		if (state.ctx?.sessionManager.getSessionId() === undefined || !isRecord(data)) return false;
+		return !fromAnotherSession(data);
 	}
 
 	/**
@@ -780,22 +951,47 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 	 * replay or a cache hit consumed nothing: it leaves the live view rather
 	 * than entering it, and a report that already counts the ask is the newer
 	 * word, so a last event cannot add it a second time.
+	 *
+	 * A settled ask leaves the live view once its final total has been fed. The
+	 * cost report cannot be what retires it: an ask that was billed and reported
+	 * nothing is counted in `unresolvedAsyncChildren` instead of being listed in
+	 * `children`, so waiting for the report would leave a child that no longer runs
+	 * counted for the rest of the session — and with it the stale mark and the
+	 * sinking clock, long after the last child ended.
 	 */
 	function trackSubflowUsage(data: unknown): void {
 		if (!fromThisSession(data)) return;
 		const key = subflowAskKey(data.runId, data.askId);
-		if (key === undefined || countedAsks.has(key)) return;
+		if (key === undefined) return;
+		const settled = SETTLED_ASK_STATES.has(String(data.state));
+		if (settled) {
+			subflowRunning.delete(key);
+		} else {
+			subflowRunning.add(key);
+			// An ask that is running again is a new attempt: a report that counted its
+			// previous one must not keep this attempt's output out of the series.
+			countedAsks.delete(key);
+		}
+		if (countedAsks.has(key)) return;
 		if (data.billed !== true) {
 			if (subflowLive.delete(key)) refreshChildSnapshot();
 			return;
 		}
 		const usage = isRecord(data.usage) ? data.usage : undefined;
+		// A notice without a total is not a total of zero: storing one would make the
+		// next real total read as a restart and replay it from zero.
+		if (usage === undefined) return;
 		subflowLive.set(key, {
 			key,
 			output: usageField(usage, "output"),
 			input: usageField(usage, "input"),
 			cacheRead: usageField(usage, "cacheRead"),
 		});
+		refreshChildSnapshot();
+		if (!settled) return;
+		// The refresh above fed the final growth; the entry itself must not outlive
+		// the ask it describes.
+		subflowLive.delete(key);
 		refreshChildSnapshot();
 	}
 
@@ -852,17 +1048,39 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		state.busSubscriptions.push(bus.on(SUBFLOW_USAGE, trackSubflowUsage));
 		state.busSubscriptions.push(
 			bus.on(SUBFLOW_CHILD, (data) => {
+				if (!fromThisSession(data)) return;
+				const key = subflowAskKey(data.runId, data.askId);
+				const now = Date.now();
+				const askState = String(data.state);
+				const settled = SETTLED_ASK_STATES.has(askState);
+				const usage = isRecord(data.usage) ? data.usage : undefined;
+				// The notice is news from the ask: it says whether the child still runs and
+				// what it has spent. A first notice may already carry a total — a resumed
+				// run, or a sighting taken after the ask started — and that total is a
+				// baseline, not output this instance watched arrive.
+				if (key !== undefined) {
+					if (settled) subflowRunning.delete(key);
+					else subflowRunning.add(key);
+					if (!childRateSeen.has(key) && usage !== undefined) {
+						childRateSeen.set(key, { output: usageField(usage, "output"), at: now });
+					}
+				}
 				// An ask that settled is the moment its usage becomes final. The read
 				// waits a microtask: the engine announces the settle just before it
 				// writes the row the report counts. Every settle of the tick shares
 				// that one read, because the report is computed after all of them.
-				if (!fromThisSession(data) || !SETTLED_ASK_STATES.has(String(data.state))) return;
-				if (subflowReadQueued) return;
-				subflowReadQueued = true;
-				queueMicrotask(() => {
-					subflowReadQueued = false;
-					requestChildUsage(SUBFLOW, true);
-				});
+				if (settled) {
+					if (subflowReadQueued) return;
+					subflowReadQueued = true;
+					queueMicrotask(() => {
+						subflowReadQueued = false;
+						requestChildUsage(SUBFLOW, true);
+					});
+					return;
+				}
+				// A running ask the live map does not hold yet still holds the clock: the
+				// child a user waits on is exactly the one that has said nothing.
+				if (key !== undefined && !subflowLive.has(key)) refreshChildSnapshot();
 			}),
 		);
 		state.busSubscriptions.push(
@@ -899,7 +1117,7 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 		resetCostUsage();
 		// Seed from this session's own history, so statistics cover the whole
 		// session instead of only the part observed since the last load.
-		const model = new SessionRateModel();
+		const model = new SessionRateModel({ childStaleMs: timing.childStaleMs });
 		for (const record of persisted.records) model.mergeRecord(record);
 		// Applying the resolution points the fresh model at the configured trace and
 		// restarts it. The live series needs no starting: a new model has no history,
@@ -1219,8 +1437,9 @@ export default function tokenRate(pi: ExtensionAPI, timing: LiveReadTiming = {})
 			`  ${"(none)".padEnd(column)}toggle the line`,
 			"",
 			"  Options accept Tab completion. Changing tick or window restarts the",
-			"  trace and keeps the statistics. Rates marked ~ are estimated from",
-			"  stream deltas; the rest are what the provider reported.",
+			"  trace and keeps the statistics. Rates marked ~ are not a fresh provider",
+			"  report: they are estimated from stream deltas, still hold a subagent's",
+			"  turn, or are held from one that has gone quiet.",
 		);
 		return lines.join("\n");
 	}

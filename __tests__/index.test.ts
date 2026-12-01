@@ -73,7 +73,14 @@ const theme = {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function createHarness(
-	options: { mode?: "tui" | "print"; events?: boolean; liveCoalesceMs?: number; liveWatchdogMs?: number } = {},
+	options: {
+		mode?: "tui" | "print";
+		events?: boolean;
+		liveCoalesceMs?: number;
+		liveWatchdogMs?: number;
+		childStaleMs?: number;
+		childTickMs?: number;
+	} = {},
 ): Harness {
 	const handlers = new Map<string, Handler[]>();
 	const commands = new Map<string, RegisteredCommand>();
@@ -170,7 +177,12 @@ function createHarness(
 		},
 	};
 
-	tokenRate(pi as never, { liveCoalesceMs: options.liveCoalesceMs, liveWatchdogMs: options.liveWatchdogMs });
+	tokenRate(pi as never, {
+		liveCoalesceMs: options.liveCoalesceMs,
+		liveWatchdogMs: options.liveWatchdogMs,
+		childStaleMs: options.childStaleMs,
+		childTickMs: options.childTickMs,
+	});
 
 	const tui = { requestRender: () => {} };
 
@@ -217,10 +229,10 @@ function createHarness(
 		answerSubflow(method: string, data: unknown) {
 			const request = [...subflowRequests].reverse().find((candidate) => candidate.method === method);
 			assert.ok(request, `a pi-subflow ${method} request was sent`);
+			// The reply envelope is the one the server sends: no `method` field.
 			bus?.emit(`pi-subflow:rpc:v1:reply:${request.requestId}`, {
 				version: 1,
 				requestId: request.requestId,
-				method,
 				success: true,
 				data,
 			});
@@ -268,6 +280,11 @@ function completedMessage(output = 400) {
 	return { message: { role: "assistant", usage: { output }, stopReason: "stop" } };
 }
 
+/** The rate segment of a widget line, `~` marker included. */
+function rateOf(line: string): string {
+	return /~?[\d.]+[kMG]? tok\/s/.exec(line)?.[0] ?? "";
+}
+
 /** A cost report shaped like pi-subagents', with `output` tokens per child. */
 function costReport(output: number, count = 2, unresolved = 0) {
 	return {
@@ -284,7 +301,9 @@ function costReport(output: number, count = 2, unresolved = 0) {
 }
 
 /** A session with one measured reply, ready for a child accounting report. */
-async function startedHarness(timing: { liveCoalesceMs?: number; liveWatchdogMs?: number } = {}): Promise<Harness> {
+async function startedHarness(
+	timing: { liveCoalesceMs?: number; liveWatchdogMs?: number; childStaleMs?: number; childTickMs?: number } = {},
+): Promise<Harness> {
 	const harness = createHarness(timing);
 	await harness.emit("session_start", { reason: "startup" });
 	await harness.emit("turn_start", {});
@@ -1129,8 +1148,12 @@ describe("subagent children", () => {
 
 		await harness.command("stats");
 		const summary = harness.notifications.at(-1) ?? "";
-		assert.match(summary, /children {2}34k tok\s+2 subagents · parallel output, never in the rates above/, summary);
-		assert.match(summary, /accounted apart from any rate/, summary);
+		assert.match(
+			summary,
+			/children {2}34k tok\s+2 subagents · parallel output, absent from the average, the peak and the spread/,
+			summary,
+		);
+		assert.match(summary, /the growth of a running child moves the line's rate and its trace at each of its turns/, summary);
 		// The parent's own rows are untouched by the child tokens.
 		assert.match(summary, /output {2}400 tok\s+1 message/, summary);
 	});
@@ -1218,6 +1241,27 @@ describe("subagent children", () => {
 		// The headline and the session rates still describe the parent alone.
 		assert.match(line, /400 tok/, line);
 		assert.doesNotMatch(line, /sub [\d.]+k tok\/s/, line);
+	});
+
+	it("moves the headline with what a running pi-subagents child produces", async () => {
+		const harness = await startedHarness();
+		harness.busEmit("subagent:async-started", {});
+		harness.answerStatus({ fleet: fleetView(5000) });
+		await sleep(0);
+		const before = rateOf(harness.line(120));
+
+		// The first fleet view is a baseline; the growth after it is throughput. A
+		// second announcement asks for a fresh read without advancing the clock, so
+		// the report is measured over the window the pause left open.
+		await sleep(120);
+		harness.busEmit("subagent:async-started", {});
+		harness.answerStatus({ fleet: fleetView(9000) });
+		await sleep(0);
+
+		const line = harness.line(120);
+		assert.match(line, /sub 9\.0k tok/, line);
+		assert.notEqual(rateOf(line), before, "the child output must move the headline");
+		assert.match(rateOf(line), /^~/, rateOf(line));
 	});
 
 	it("adopts a finished child at its completion notice, without double counting", async () => {
@@ -1515,16 +1559,37 @@ describe("pi-subflow children", () => {
 	/**
 	 * A cost report shaped like pi-subflow's. Its `parent` is large on purpose:
 	 * this session measures its own parent turns, so counting the field again
-	 * would double every one of them.
+	 * would double every one of them. `childTotal` and `total` are derived the
+	 * way the server derives them, from the children it lists.
 	 */
-	function subflowReport(children: unknown[], unresolved = 0) {
+	function subflowReport(children: unknown[], unresolved = 0, sessionId = "session-1") {
+		const childTotal = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 };
+		for (const child of children) {
+			if (typeof child !== "object" || child === null) continue;
+			const usage = (child as { usage?: typeof childTotal }).usage;
+			if (usage === undefined) continue;
+			childTotal.input += usage.input;
+			childTotal.output += usage.output;
+			childTotal.cacheRead += usage.cacheRead;
+			childTotal.cacheWrite += usage.cacheWrite;
+			childTotal.cost += usage.cost;
+			childTotal.turns += usage.turns;
+		}
+		const parent = { input: 50_000, output: 9000, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 7 };
 		return {
 			version: 1,
-			sessionId: "session-1",
-			parent: { input: 50_000, output: 9000, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 7 },
+			sessionId,
+			parent,
 			children,
-			childTotal: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
-			total: { input: 50_000, output: 9000, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 7 },
+			childTotal,
+			total: {
+				input: parent.input + childTotal.input,
+				output: parent.output + childTotal.output,
+				cacheRead: parent.cacheRead + childTotal.cacheRead,
+				cacheWrite: parent.cacheWrite + childTotal.cacheWrite,
+				cost: parent.cost + childTotal.cost,
+				turns: parent.turns + childTotal.turns,
+			},
 			unresolvedAsyncChildren: unresolved,
 		};
 	}
@@ -1610,7 +1675,11 @@ describe("pi-subflow children", () => {
 
 		await harness.command("stats");
 		const summary = harness.notifications.at(-1) ?? "";
-		assert.match(summary, /children {2}34k tok\s+2 subagents · parallel output, never in the rates above/, summary);
+		assert.match(
+			summary,
+			/children {2}34k tok\s+2 subagents · parallel output, absent from the average, the peak and the spread/,
+			summary,
+		);
 	});
 
 	it("sums both engines when a session runs both", async () => {
@@ -1696,11 +1765,11 @@ describe("pi-subflow children", () => {
 		await harness.command("stats");
 		assert.doesNotMatch(harness.notifications.at(-1) ?? "", /children/, "a cache hit is no child to show");
 
-		// A billed child beside a replay is the only one counted, and the report's
-		// zeroed usage for the replay cannot inflate the count.
+		// A billed child beside a replay is the only one counted. The server zeroes
+		// the usage of an unbilled row, so a replay carries nothing to count.
 		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-1", capabilities: {} });
 		harness.answerSubflowCost(
-			subflowReport([ask("wf-1", "ask-b", 4000), ask("wf-1", "ask-c", 9000, 0, 0, { billed: false, state: "replayed" })]),
+			subflowReport([ask("wf-1", "ask-b", 4000), ask("wf-1", "ask-c", 0, 0, 0, { billed: false, state: "replayed" })]),
 		);
 		const line = harness.line(120);
 		assert.match(line, /sub 4\.0k tok/, line);
@@ -1751,5 +1820,166 @@ describe("pi-subflow children", () => {
 		assert.equal(harness.subflowRequests.length, requests + 1);
 		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 4000));
 		assert.match(harness.line(120), /sub 4\.0k tok/, harness.line(120));
+	});
+
+	it("moves the headline with what a live child produces", async () => {
+		const harness = await startedHarness();
+		const before = rateOf(harness.line(120));
+
+		// The start notice seeds the ask at nothing, so its whole first turn is
+		// output this meter watched arrive.
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-a", "running", 0));
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 4000));
+		await sleep(120);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 9000));
+
+		const line = harness.line(120);
+		assert.match(line, /sub 9\.0k tok/, line);
+		assert.notEqual(rateOf(line), before, "the child output must move the headline");
+		// Timing comes from a per-turn report rather than a streamed delta, so the
+		// rate that holds it is an estimate.
+		assert.match(rateOf(line), /^~/, rateOf(line));
+	});
+
+	it("sinks the rate while a child it heard from stays silent", async () => {
+		// A child report is measured over a real window, then silence begins.
+		const harness = await startedHarness({ childStaleMs: 40, childTickMs: 20 });
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-a", "running", 0));
+		await sleep(150);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 60_000));
+		const measured = rateOf(harness.line(120));
+		assert.match(measured, /^~/, `a child's report must be marked estimated: ${measured}`);
+
+		// Nothing reaches the meter for longer than the stale window. The tick keeps
+		// advancing the clock, so the headline sinks instead of hanging on the
+		// reading the child's last turn left behind, and it stays marked as held.
+		await sleep(500);
+		const held = rateOf(harness.line(120));
+		assert.notEqual(held, measured, `the rate stayed welded to its last reading: ${measured}`);
+		assert.match(held, /^~/, `a held rate must stay an estimate: ${held}`);
+	});
+
+	it("takes the smaller total of a restarted ask as a new baseline", async () => {
+		const harness = await startedHarness({ childStaleMs: 10_000, childTickMs: 10_000 });
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-a", "running", 0));
+		await sleep(120);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 9000));
+		const measured = rateOf(harness.line(120));
+
+		// The ask settles, and a stop cancelled the call behind it: pi-subflow leaves
+		// a cancelled call out of the journal, so a resume runs it again under the
+		// same run and ask id and its usage starts again at zero.
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-a", "done", 9000));
+		await sleep(0);
+		harness.answerSubflowCost(subflowReport([ask("wf-1", "ask-a", 9000)]));
+
+		// The re-run's first total is below the old one. It is the baseline the new
+		// attempt grows from, not output that was unproduced: nothing is fed.
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 500));
+		assert.equal(rateOf(harness.line(120)), measured, "the re-run's baseline was replayed as throughput");
+
+		// What it produces from there on is output this instance watched arrive.
+		await sleep(120);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 2500));
+		assert.notEqual(rateOf(harness.line(120)), measured, "the re-run's growth was not fed");
+	});
+
+	it("stops the clock when the last ask settles without reporting usage", async () => {
+		const harness = await startedHarness({ childStaleMs: 40, childTickMs: 20 });
+		// An ask cancelled before its first turn reports nothing at all. pi-subflow
+		// still pushes a settle usage event for it, counts it in
+		// `unresolvedAsyncChildren` and leaves it out of `children` for good.
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-a", "running", 0));
+		await sleep(120);
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-a", "cancelled", 0));
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 0, { state: "cancelled" }));
+		await sleep(0);
+		harness.answerSubflowCost(subflowReport([], 1));
+
+		const settled = rateOf(harness.line(120));
+		await sleep(500);
+		assert.equal(rateOf(harness.line(120)), settled, "an ask that no longer runs kept the clock sinking");
+	});
+
+	it("ages a line whose child runs and has not reported yet", async () => {
+		// An ask queued behind the concurrency limit reports no usage until its first
+		// turn ends. The notice is all the meter has, and the child is still running.
+		const harness = await startedHarness({ childStaleMs: 40, childTickMs: 20 });
+		const started = rateOf(harness.line(120));
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-a", "queued", 0));
+		await sleep(300);
+		const held = rateOf(harness.line(120));
+		assert.notEqual(held, started, "a child that never reported froze the line");
+		assert.match(held, /^~/, `a held rate must be marked: ${held}`);
+	});
+
+	it("takes a first notice that already carries a total as a baseline", async () => {
+		const harness = await startedHarness();
+		const before = rateOf(harness.line(120));
+		// An ask first sighted mid-run, or one of a resumed run, arrives with what it
+		// has spent already. That total is a baseline, not output watched now.
+		harness.busEmit("pi-subflow:child", childEvent("wf-1", "ask-a", "running", 12_000));
+		await sleep(120);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 12_000));
+		const line = harness.line(120);
+		assert.match(line, /sub 12k tok/, line);
+		assert.equal(rateOf(line), before, "the first notice's total was replayed as throughput");
+	});
+
+	it("reads a usage event without a total as no news", async () => {
+		const harness = await startedHarness({ childStaleMs: 10_000, childTickMs: 10_000 });
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 9000));
+		const measured = rateOf(harness.line(120));
+
+		// The engine always sends a total, so this is a malformed notice rather than a
+		// sign the ask unproduced output: it must not lower the live total, which the
+		// next real report would then be measured against as if nothing had happened.
+		const blank: Record<string, unknown> = usage("wf-1", "ask-a", 9000);
+		delete blank.usage;
+		harness.busEmit("pi-subflow:usage", blank);
+
+		const line = harness.line(120);
+		assert.match(line, /sub 9\.0k tok/, line);
+		assert.equal(rateOf(line), measured, "a notice without a total moved the rate");
+	});
+
+	it("ignores a cost report that names another session", async () => {
+		const harness = await startedHarness();
+		settleStartup(harness);
+		harness.busEmit("pi-subflow:jobs-changed", { version: 1, sessionId: "session-1" });
+		// Two runtimes of one engine can listen on the same request channel while a
+		// session is replaced, and each answers with its own session's account.
+		harness.answerSubflowCost(subflowReport([ask("wf-1", "ask-a", 4000)], 0, "session-2"));
+		assert.doesNotMatch(harness.line(120), /sub /, harness.line(120));
+	});
+
+	it("does not replay settled accounting as throughput", async () => {
+		const harness = await startedHarness();
+		const before = rateOf(harness.line(120));
+
+		// A child that finished long before this instance loaded: its tokens are
+		// accounting, and the line must not claim them as output produced now.
+		harness.busEmit("pi-subflow:ready", { version: 1, sessionId: "session-1", capabilities: {} });
+		harness.answerSubflowCost(subflowReport([ask("wf-1", "ask-a", 500_000)]));
+
+		const line = harness.line(120);
+		assert.match(line, /sub 500k tok/, line);
+		assert.equal(rateOf(line), before, "a settled report is not throughput");
+	});
+
+	it("takes a child's first total as a baseline, not as throughput", async () => {
+		const harness = await startedHarness();
+		const before = rateOf(harness.line(120));
+
+		// A child this instance did not watch start: its first report says what it
+		// has spent so far, not what it just produced.
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 40_000));
+		assert.match(harness.line(120), /sub 40k tok/, harness.line(120));
+		assert.equal(rateOf(harness.line(120)), before, "a first total is not throughput");
+
+		// What it produces from there on is.
+		await sleep(120);
+		harness.busEmit("pi-subflow:usage", usage("wf-1", "ask-a", 43_000));
+		assert.match(rateOf(harness.line(120)), /^~[1-9]/, harness.line(120));
 	});
 });

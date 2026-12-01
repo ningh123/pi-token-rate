@@ -348,7 +348,7 @@ describe("RateView", () => {
 				"      spread  100 … 100 tok/s   median 100 tok/s",
 				" first token  0.6s              1 of 1 message timed",
 				"       trace  ································  32 bars · 0.5s each · 16.0s span",
-				"  every rate comes from provider-reported usage",
+				"  every rate of the session's own replies comes from provider-reported usage",
 			].join("\n"),
 		);
 	});
@@ -549,16 +549,33 @@ describe("subagent children", () => {
 		assert.match(line, /sub 34k tok/, line);
 	});
 
-	it("reports the children on their own row, apart from every rate", () => {
+	it("reports the children on their own row, apart from the session's own rates", () => {
 		const model = new SessionRateModel();
 		model.mergeRecord(record());
 		model.setChildren({ output: 34_000, input: 120_000, cacheRead: 90_000, children: 3, unresolved: 0 });
 		const report = new RateView(model).summary(NOW);
-		assert.match(report, /children {2}34k tok\s+3 subagents · parallel output, never in the rates above/, report);
-		assert.match(report, /accounted apart from any rate/, report);
+		assert.match(
+			report,
+			/children {2}34k tok\s+3 subagents · parallel output, absent from the average, the peak and the spread/,
+			report,
+		);
+		assert.match(report, /the growth of a running child moves the line's rate and its trace at each of its turns/, report);
 		// The parent's own account is untouched by the child tokens.
 		assert.match(report, /output {2}400 tok\s+1 message/, report);
 		assert.doesNotMatch(report, /lower bound/, report);
+	});
+
+	it("does not mark a session average the headline falls back to", () => {
+		const model = new SessionRateModel();
+		model.mergeRecord(record({ tokens: 1000, elapsedMs: 10_000, ttftMs: 600 }));
+		model.begin(0);
+		// A child report that no observation has absorbed leaves the live rate at zero,
+		// so the headline falls back to the session average. That number is measured
+		// from provider-reported usage and must not inherit the child's marker.
+		model.addChildTokens(4000, 0);
+		const line = new RateView(model).widgetLines(120, { style, now: 0 })[0] ?? "";
+		assert.match(line, /100 tok\/s/, line);
+		assert.doesNotMatch(line, /~/, line);
 	});
 
 	it("carries the lower-bound caveat only when a run could not be read", () => {

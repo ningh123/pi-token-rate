@@ -12,7 +12,8 @@ the session's average, peak, and first-token wait — styled with the active
 theme and trimmed to the terminal width. Measurement covers the whole
 session: nothing restarts across messages, tool calls, `/reload`, `/resume`,
 forks, or branch switches. Live values are marked `~` until the provider
-reports real usage.
+reports real usage — and so is a rate that still holds a subagent's turn
+report, or one held while a running child has gone quiet.
 
 ## Install
 
@@ -70,11 +71,11 @@ Token rate · this session
       spread  31 … 744 tok/s    median 175 tok/s
  first token  5.0s              31 of 242 messages timed
    summaries  6.4k tok          3 calls · 41.2s end to end
-    children  92k tok          6 subagents · parallel output, never in the rates above
+    children  92k tok          6 subagents · parallel output, absent from the average, the peak and the spread
        trace  ▇█▇██▇█▇█▇█▇█▇█▇██▇█▇█▇█▇█▇█▇██▇  32 bars · 1.0s each · 32.0s span
   43 messages arrived faster than a frame: tokens counted, but no rate can be derived from them
   summarization is timed end to end, so it counts towards the output but not towards the average, the peak or the spread
-  rates marked ~ are estimated from stream deltas; the rest are provider-reported
+  rates marked ~ are estimated from stream deltas, or hold a child's turn, or are held from a child that has gone quiet; the rest are provider-reported
 ```
 
 `spread` is the distribution of per-message rates, so a peak far above the median
@@ -89,7 +90,10 @@ ends, the provider's figure replaces the estimate and recalibrates future ones.
 
 - **Generation time only.** A message's rate covers the window from its first
   token to its last. Queueing, provider retries, and stalls are not generation
-  time, so they never deflate a rate. Bars follow the same rule.
+  time, so they never deflate a rate. A bar fed by a subagent is the exception:
+  the child reports at its turn boundaries, so that bar measures its turn
+  against the interval between two reports and approximates the rate rather
+  than timing it.
 - **Peak.** The fastest single message, recomputed from stored records so it
   survives a reload. Responses the provider buffered — the whole answer written
   before delivery began — are held out of the peak, and messages shorter than
@@ -105,16 +109,31 @@ ends, the provider's figure replaces the estimate and recalibrates future ones.
   of `avg`, `peak`, and `spread`. Their tokens count towards the session total.
   A summary that never reports usage is not recorded.
 - **Subagents.** Children of pi-subagents and pi-subflow are separate pi
-  sessions, so their output never enters a rate: it is accounted by the engine
-  that ran them and shown as one total. pi-subagents' live totals are read when
-  it announces a change — its job-view notice for background runs, the hosting
-  `subagent` tool call's progress for foreground ones — with a quiet-period
-  watcher as the fallback, never a fixed cadence. pi-subflow pushes a usage
-  event after every child turn, and its readiness, child, and job-view notices
-  say when the settled account has moved. Both engines are kept apart by
-  source-prefixed keys and summed, so a session that uses both shows both.
-  `sub 92k+ tok` marks a lower bound; without either engine installed the
-  segment and the row never appear.
+  sessions, so none of their reply streams here: the engines account for them
+  and the meter shows one cumulative total. What each running child has
+  produced is read when its engine announces it — pi-subagents' job-view notice
+  and its hosting `subagent` tool call for foreground runs, with a quiet-period
+  watcher as the fallback; pi-subflow pushes a usage event at each of a child's
+  turns — and the growth of those live totals is fed into the same series as
+  the session's own deltas. The headline rate and the trace therefore cover the
+  session's own replies plus the live growth of running children, while `avg`,
+  `peak`, `spread`, and the total keep describing the session's replies alone.
+  A child reports at its turn boundaries rather than per streamed delta, so its
+  output arrives in steps, and each step is measured over that ask's own
+  interval between two reports: a bar fed by a child is its turn's rate rather
+  than the meter's clock. A rate that still holds one of those steps is shown
+  with `~`, and so is one held while a running child has said nothing for a few
+  smoothing constants — an ask that is queued, or whose first turn has not
+  ended, is running and silent, so it counts too. The meter advances its own
+  clock then, so the number sinks instead of hanging on a reading that has gone
+  stale, and it stops the moment the last child leaves: an ask that settles
+  leaves the live view at once, including one that was cancelled before it
+  reported anything. The settled account is added to the segment, never to the
+  rate: a report read after a `/reload` must not replay old work as a burst, and
+  a report another session answers is ignored.
+  Both engines are kept apart by source-prefixed keys and summed, so a session
+  that uses both shows both. `sub 92k+ tok` marks a lower bound; without either
+  engine installed the segment and the row never appear.
 
 ## License
 

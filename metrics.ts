@@ -56,6 +56,29 @@ export const MIN_SAMPLE_WEIGHT = 0.35;
 export const MAX_SMOOTHING_STEP_MS = 1000;
 
 /**
+ * Smallest share of the smoothed average that child output must hold for the
+ * rate to be marked estimated.
+ *
+ * The marker follows the average instead of a clock beside it. A sample keeps
+ * weight for several smoothing constants, so a window of one constant called a
+ * rate exact while about a third of it still came from a child's report. The
+ * floor is what ends it: the share decays geometrically, and below this it can
+ * no longer move the number on screen.
+ */
+export const MIN_CHILD_SHARE = 0.005;
+
+/**
+ * Silence from a running child, in smoothing constants, after which its rate
+ * stops describing the present.
+ *
+ * Children report at their step boundaries, so a gap is normal: a tool run, or
+ * one long generation, reports nothing for tens of seconds, and the smoothed
+ * rate cannot move until the next report arrives. A number held that long is a
+ * stale reading, and showing it as stale is better than showing it as now.
+ */
+export const STALE_CHILD_TAUS = 2.5;
+
+/**
  * Minimum generation time inside a sparkline bucket before that bucket may set
  * the session peak.
  *
@@ -211,8 +234,9 @@ export function formatRate(tokensPerSecond: number): string {
 }
 
 /**
- * The headline rate, with `~` in front when it is estimated from stream deltas
- * rather than reported by the provider.
+ * The headline rate, with `~` in front when it is not a fresh provider-reported
+ * measurement: it is estimated from deltas, still holds a child's report, or is
+ * held from a child that has gone quiet.
  */
 export function formatRateSegment(tokensPerSecond: number, exact: boolean): string {
 	const rate = formatRate(tokensPerSecond);
@@ -232,12 +256,14 @@ export type SummaryKind = "compaction" | "branch-summary";
  * Cumulative usage of the subagent children this session has run.
  *
  * A child is its own pi session: its messages never reach this session's event
- * bus, so nothing about it can be measured while it runs. What the engines
- * report instead is accounting — the tokens every finished child consumed,
- * reconciled at a turn boundary — combined with a live view of the tokens each
- * running child has produced: pi-subagents' status read or pi-subflow's usage
- * event. Either way this is a snapshot rather than a record: it has no window,
- * and no rate can be derived from it.
+ * bus, so none of its reply streams here. What the engines report instead is
+ * accounting — the tokens every finished child consumed, reconciled at a turn
+ * boundary — combined with a live view of the tokens each running child has
+ * produced: pi-subagents' status read or pi-subflow's usage event. The live
+ * totals are a snapshot rather than a record, so no rate is derived from them
+ * here; the caller turns their growth into observations for the rate series
+ * (see `SessionRateModel.addChildTokens`), which is why the line's rate moves
+ * at each child turn.
  */
 export interface ChildUsageSnapshot {
 	/** Cumulative output tokens across every counted child. */
@@ -353,7 +379,7 @@ export interface MessageRecord {
 export interface SessionRateLive {
 	/** Smoothed output rate over the whole session. */
 	smoothed: number;
-	/** Cumulative output tokens for the session. */
+	/** Cumulative output tokens of the session's own replies, child output excluded. */
 	tokens: number;
 	/** Highest sustained rate seen this session. */
 	peak: number;
@@ -363,6 +389,13 @@ export interface SessionRateLive {
 	activity: "idle" | "streaming" | "summarizing";
 	/** Elapsed time of a call that does not stream, 0 otherwise. */
 	silentElapsedMs: number;
+	/**
+	 * True while the smoothed rate is not a fresh measurement of now: it still
+	 * holds child output that arrived as a cumulative report rather than a
+	 * streamed delta, or children run and none has reported for a while, so the
+	 * number is held from the last report rather than read from the present.
+	 */
+	estimated: boolean;
 }
 
 export interface SessionRateStats {
@@ -442,15 +475,23 @@ export interface SessionRateOptions {
 	buckets?: number;
 	/** Estimated-tokens to reported-tokens ratio learned from finished messages. */
 	calibration?: number;
+	/**
+	 * Silence from a running child after which its contribution counts as stale.
+	 * Defaults to a few smoothing constants, and exists so a test can watch a
+	 * child fall silent without waiting out the real window.
+	 */
+	childStaleMs?: number;
 }
 
 /**
  * Tracks output-token throughput for a whole session.
  *
- * Deltas from every assistant message feed one continuous series. Rates are
- * derived from the tokens produced between two observations, then smoothed with
- * an exponential moving average, so a burst of deltas inside a few milliseconds
- * cannot dominate the displayed number.
+ * Deltas from every assistant message feed one continuous series, and the
+ * growth of the output the engines report for subagent children joins the same
+ * one: the headline rate and the trace measure everything the session paid for.
+ * Rates are derived from the tokens produced between two observations, then
+ * smoothed with an exponential moving average, so a burst of deltas inside a
+ * few milliseconds cannot dominate the displayed number.
  */
 export class SessionRateModel {
 	private readonly tau: number;
@@ -459,6 +500,34 @@ export class SessionRateModel {
 	private calibration: number;
 
 	private chars = 0;
+	/**
+	 * Cumulative output the session's children produced, as their engines
+	 * reported it. It shares the live series with `chars`: the rate and the trace
+	 * measure everything the session paid for, while the session's own tokens,
+	 * statistics, and message in flight stay parent-only.
+	 */
+	private childTokens = 0;
+	/** When child output last reached the live series, for the estimated marker. */
+	private lastChildAt = 0;
+	/**
+	 * When the live series started, as a child's clock reads it.
+	 *
+	 * The first child report a series hears has no previous one to measure
+	 * against, so its growth is measured from here: the time since the series
+	 * began is the one interval that cannot overstate it.
+	 */
+	private childClockBase = 0;
+	/**
+	 * Share of the smoothing weight that child samples contributed, 0 to 1.
+	 *
+	 * Tracked beside the average rather than inferred from a clock, because the
+	 * marker on screen has to describe what the number actually holds.
+	 */
+	private childShare = 0;
+	/** Children the caller reports as running right now. */
+	private liveChildren = 0;
+	/** Silence after which a running child's contribution counts as stale. */
+	private childStaleMs: number;
 	private lastTokens = 0;
 	private emaRaw = 0;
 	/** Total smoothing weight applied so far, for bias correction. */
@@ -515,6 +584,12 @@ export class SessionRateModel {
 	private messageStartChars = 0;
 	private messageFirstChunkTokens = 0;
 	private messagePeak = 0;
+	/**
+	 * True while the open bucket holds child output, so its bar cannot become the
+	 * peak of the message in flight: that peak is recorded as the parent reply's
+	 * own speed, and a child's throughput must not land in a session record.
+	 */
+	private bucketHasChild = false;
 
 	private records: MessageRecord[] = [];
 	/** Latest cumulative child-subagent usage, replaced wholesale at each report. */
@@ -525,11 +600,21 @@ export class SessionRateModel {
 		this.bucketMs = options.bucketMs ?? DEFAULT_BUCKET_MS;
 		this.bucketLimit = options.buckets ?? DEFAULT_BUCKETS;
 		this.calibration = options.calibration && options.calibration > 0 ? options.calibration : 1;
+		this.childStaleMs =
+			options.childStaleMs !== undefined && options.childStaleMs > 0 ? options.childStaleMs : this.tau * STALE_CHILD_TAUS;
 	}
 
 	/** Start (or restart) the live series. Aggregates are kept. */
 	begin(now: number): void {
 		this.chars = 0;
+		this.childTokens = 0;
+		this.lastChildAt = 0;
+		this.childClockBase = now;
+		// A restarted series owes nothing to a child: the output it watched, the
+		// share of the average that came from it, and the children themselves are
+		// gone with the session that held them.
+		this.childShare = 0;
+		this.liveChildren = 0;
 		this.lastTokens = 0;
 		this.emaRaw = 0;
 		this.weight = 0;
@@ -603,6 +688,7 @@ export class SessionRateModel {
 		this.bucketStart = now;
 		this.bucketTokens = 0;
 		this.bucketActiveMs = 0;
+		this.bucketHasChild = false;
 		this.history = [];
 		// A new window starts from nothing, so the old peak must not keep the
 		// first bars of the new one flat.
@@ -619,7 +705,57 @@ export class SessionRateModel {
 			activity: this.isSummarizing ? "summarizing" : this.messageActive ? "streaming" : "idle",
 			// A call that does not stream can only be timed from end to end.
 			silentElapsedMs: this.isSummarizing ? Math.max(0, now - this.silentStart) : 0,
+			// Two ways a rate stops being a measurement of now: it still holds a
+			// child's report, or children run and none has reported for a while.
+			estimated: this.holdsChildOutput() || this.isChildRateStale(now),
 		};
+	}
+
+	/**
+	 * True while the average still holds output a child produced.
+	 *
+	 * The share is the one the average itself carries, so the marker describes
+	 * the number on screen: it appears when the sample enters, and clears only
+	 * once later observations have displaced it. A clock beside the average called
+	 * a rate exact while a third of it still came from the child.
+	 */
+	private holdsChildOutput(): boolean {
+		return this.childTokens > 0 && this.childShare >= MIN_CHILD_SHARE;
+	}
+
+	/**
+	 * True while a child this instance has heard from is still running, which is
+	 * what an advancing clock has something to say about.
+	 */
+	isWaitingOnChildren(): boolean {
+		return this.liveChildren > 0 && this.lastChildAt > 0;
+	}
+
+	/**
+	 * True while children run and none has reported for longer than the stale
+	 * window, so the displayed rate is a reading held from the last report.
+	 */
+	isChildRateStale(now: number): boolean {
+		if (!this.isWaitingOnChildren()) return false;
+		return now - this.lastChildAt > this.childStaleMs;
+	}
+
+	/**
+	 * Report how many children are running now, and when the count was taken.
+	 *
+	 * The series counts a child's output only when its engine announces it, so
+	 * nothing in the model can tell an idle session from one whose children are
+	 * between two turns. The count is what makes that silence mean something, and
+	 * a child that appears is heard from by appearing: without a reference here, a
+	 * queued ask, a first turn that has not ended, or a meter that loaded mid-run
+	 * and took its first total as a baseline would leave the clock unset, and the
+	 * line would hang on its last reading instead of sinking.
+	 */
+	setLiveChildren(count: number, now?: number): void {
+		const next = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+		const appeared = next > 0 && this.liveChildren === 0;
+		this.liveChildren = next;
+		if (appeared && now !== undefined) this.lastChildAt = now;
 	}
 
 	/**
@@ -760,9 +896,71 @@ export class SessionRateModel {
 	}
 
 	/**
-	 * Advance the clock without new tokens, so the smoothed rate decays while
-	 * the agent runs tools. Does not touch the sparkline: the trace shows
-	 * generation activity and holds still when nothing is being generated.
+	 * Feed output tokens that a child of this session produced into the live
+	 * series.
+	 *
+	 * A child runs in a session of its own, so none of its reply streams here:
+	 * the engines report cumulative usage at boundaries — after each child turn —
+	 * and the caller hands over the growth since the previous report together
+	 * with `spanMs`, the interval that growth covers. Those tokens join the trace
+	 * and the smoothed rate, which then measure everything the session is paying
+	 * for. Child timing is coarser than a streamed delta, so `live().estimated`
+	 * marks the rate while the average still holds a contribution, and while a
+	 * running child has gone quiet long enough that the number is held rather than
+	 * measured. The session's statistics and the message in flight are left alone:
+	 * they describe the session's own replies, and `stats` is what they are for.
+	 */
+	addChildTokens(tokens: number, now: number, spanMs?: number): void {
+		if (!Number.isFinite(tokens) || tokens <= 0) return;
+		// The interval the growth covers: what the caller measured for its ask, or,
+		// for a caller that has only a clock, the time since the child was last heard
+		// from — the series start for a first report. It is taken before `advance`
+		// moves the sample clock.
+		const span =
+			spanMs !== undefined && Number.isFinite(spanMs) && spanMs > 0
+				? spanMs
+				: Math.max(1, now - (this.lastChildAt > 0 ? this.lastChildAt : this.childClockBase));
+		// Whatever the session itself produced since the last observation belongs to
+		// its own sample, never to the interval this child's report describes.
+		this.advance(now, true);
+		this.childTokens += tokens;
+		// `advance` finds what is new by comparing this total, and the child's growth
+		// is folded in below on its own span instead of on the meter's clock.
+		this.lastTokens = this.tokens + this.childTokens;
+		this.lastChildAt = now;
+		this.sampleChild(tokens, span);
+	}
+
+	/**
+	 * Fold one child report into the average and the trace.
+	 *
+	 * The caller says over how long the ask produced it, which is the only span
+	 * the engine can attribute the output to. Measuring it against the meter's own
+	 * clock instead divides a whole turn by however long ago the last observation
+	 * of any kind happened: a 55-second turn that produced 2000 tokens then reads
+	 * as thousands of tokens a second rather than the ~36 it ran at. The bar keeps
+	 * the turn's own tokens against the turn's own time for the same reason, and
+	 * the weight it moves the average by is capped so one long turn cannot replace
+	 * the average in a single step.
+	 */
+	private sampleChild(tokens: number, spanMs: number): void {
+		const span = Math.max(1, spanMs);
+		const instant = (tokens / span) * 1000;
+		this.bucketTokens += tokens;
+		this.bucketActiveMs += span;
+		this.bucketHasChild = true;
+		const alpha = 1 - Math.exp(-Math.min(span, MAX_SMOOTHING_STEP_MS) / this.tau);
+		this.emaRaw += (instant - this.emaRaw) * alpha;
+		this.weight += alpha * (1 - this.weight);
+		this.childShare = this.childShare + alpha * (1 - this.childShare);
+	}
+
+	/**
+	 * Advance the clock without new tokens, so the smoothed rate decays while the
+	 * agent runs tools. A bucket that already holds output is drawn rather than
+	 * dropped — the tick that lets a silent child's rate sink runs through here,
+	 * and the tokens in front of it were produced — while an empty one is dropped,
+	 * so the trace holds still when nothing is generated.
 	 */
 	observe(now: number): void {
 		this.advance(now, false);
@@ -1009,11 +1207,16 @@ export class SessionRateModel {
 	private applyCalibration(next: number): void {
 		if (next === this.calibration || !(this.calibration > 0)) return;
 		const scale = next / this.calibration;
-		this.lastTokens *= scale;
-		this.sampleTokens *= scale;
-		this.bucketTokens *= scale;
-		this.messageStartTokens *= scale;
 		this.calibration = next;
+		// The session's own characters are re-estimated at the new factor, so the
+		// reference the message started from moves with them and the message in
+		// flight keeps its window.
+		this.messageStartTokens *= scale;
+		// The reference for the next delta is everything counted now, the child's
+		// reported usage included. A child's total is the engine's own accounting,
+		// which no calibration governs: scaling it credited that output again as a
+		// burst, and the trace grew a bar at a rate nobody produced.
+		this.lastTokens = this.tokens + this.childTokens;
 	}
 
 	/**
@@ -1041,7 +1244,9 @@ export class SessionRateModel {
 			this.clockStarted = true;
 		}
 
-		const tokens = this.tokens;
+		// The same series carries the parent's streamed output and the child totals
+		// the engines report, so one rate and one trace describe the whole session.
+		const tokens = this.tokens + this.childTokens;
 		const produced = Math.max(0, tokens - this.lastTokens);
 		this.lastTokens = tokens;
 		if (countTokens) this.sampleTokens += produced;
@@ -1068,6 +1273,9 @@ export class SessionRateModel {
 		// Compound the weight exactly like the average it corrects, so a steady
 		// rate reads back unchanged instead of drifting.
 		this.weight += alpha * (1 - this.weight);
+		// The child share follows the same arithmetic in and out, so the marker
+		// describes what the average holds now rather than what it once held.
+		this.childShare = this.childShare * (1 - alpha);
 		this.sampleTokens = 0;
 		this.sampleAt = now;
 	}
@@ -1076,13 +1284,16 @@ export class SessionRateModel {
 	private flushBuckets(now: number, emit: boolean): void {
 		const start = this.bucketStart ?? now;
 		if (now - start < this.bucketMs) return;
-		if (emit) {
+		if (emit || this.bucketTokens > 0) {
+			// A bucket that holds output is always drawn. An advancing clock reaches
+			// this path too — the tick that lets a silent child's rate sink — and
+			// dropping the open bucket there threw away whatever the session had
+			// streamed into it, so a tick every 500ms could empty half the trace.
 			this.push(this.bucketTokens, this.bucketActiveMs);
 		} else {
-			// The trace holds still while the agent runs tools, so the pending
-			// bucket is dropped rather than drawn as a bar.
-			this.bucketTokens = 0;
-			this.bucketActiveMs = 0;
+			// The trace holds still while nothing is generated: an empty bucket is
+			// dropped rather than drawn as a zero bar.
+			this.bucketHasChild = false;
 		}
 		// Keep the remainder so buckets stay aligned to the series start.
 		this.bucketStart = now - ((now - start) % this.bucketMs);
@@ -1110,9 +1321,12 @@ export class SessionRateModel {
 		this.history.push(rate);
 		if (this.history.length > this.bucketLimit) this.history.shift();
 		this.traceScale = Math.max(rate, this.traceScale * TRACE_SCALE_RELEASE);
-		if (activeMs >= MIN_PEAK_ACTIVE_MS && this.messageActive && rate > this.messagePeak) {
+		// A bar that holds child output says nothing about the parent message's own
+		// speed, and the message peak is what the session record keeps.
+		if (!this.bucketHasChild && activeMs >= MIN_PEAK_ACTIVE_MS && this.messageActive && rate > this.messagePeak) {
 			this.messagePeak = rate;
 		}
+		this.bucketHasChild = false;
 	}
 }
 

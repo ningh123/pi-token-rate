@@ -454,6 +454,178 @@ describe("SessionRateModel live series", () => {
 		assert.ok(Math.abs(smoothed - 200) < 5, `expected ~200 tok/s, got ${smoothed}`);
 		assert.ok(model.peak <= 210, `peak should not exceed the real rate, got ${model.peak}`);
 	});
+
+	it("feeds the output of subagent children into the same rate and trace", () => {
+		const model = new SessionRateModel({ smoothingMs: 6000 });
+		model.begin(0);
+		model.beginMessage(0);
+		// 800 characters over one second is 200 tokens, so about 200 tok/s.
+		stream(model, { deltas: 20, chars: 40, spanMs: 1000 });
+		model.endMessage(1000);
+		const parentOnly = model.live(1000).smoothed;
+		// The average is deliberately damped for the first samples, so this only
+		// has to be a real rate the child contribution can lift.
+		assert.ok(parentOnly > 50, `the parent stream made no rate: ${parentOnly}`);
+
+		// Two child turns report 2000 tokens each, one second apart, and a third one
+		// closes a trace bar. They are part of the session's throughput, so they move
+		// the same number and the same trace.
+		model.addChildTokens(2000, 1000);
+		model.addChildTokens(2000, 2000);
+		model.addChildTokens(1000, 3000);
+		const rate = model.live(3000).smoothed;
+		assert.ok(rate > parentOnly * 2, `child output did not reach the rate: ${parentOnly} -> ${rate}`);
+		assert.ok((model.sparkline.at(-1) ?? 0) > 0, `the trace did not record the child output: ${model.sparkline}`);
+
+		// The session's own figures stay its own: children have their own segment.
+		assert.equal(model.tokens, 200, "the session's own tokens are unchanged");
+		assert.equal(model.stats.totalTokens, 200);
+		assert.equal(model.stats.messages, 1);
+	});
+
+	it("keeps child output out of the message's own peak", () => {
+		const model = new SessionRateModel({ smoothingMs: 6000, bucketMs: 500 });
+		model.begin(0);
+		model.beginMessage(0);
+		stream(model, { deltas: 20, chars: 40, spanMs: 1000 });
+
+		// A child reports far more tokens than the parent is producing. Its bar is
+		// part of the trace, but the peak written into the session record is the
+		// parent's own speed and must not inherit it.
+		model.addChildTokens(3000, 1200);
+		model.addChildTokens(3000, 1700);
+		const record = model.endMessage(1800, 200);
+		assert.ok((record?.peakRate ?? 0) < 1000, `a child bar became the message peak: ${record?.peakRate}`);
+		assert.ok(model.peak < 1000, `a child bar became the session peak: ${model.peak}`);
+	});
+
+	it("marks a rate as estimated while the average still holds child output", () => {
+		const model = new SessionRateModel({ smoothingMs: 6000 });
+		model.begin(0);
+		assert.equal(model.live(0).estimated, false);
+		model.addChildTokens(1000, 1000);
+		assert.equal(model.live(1000).estimated, true, "child output was just seen");
+		// One smoothing constant later the average still holds about a third of that
+		// sample, so the marker has to stay: it describes the number on screen, not the
+		// time since the report.
+		model.observe(7001);
+		assert.equal(model.live(7001).estimated, true, "the average still holds the report");
+		// Only observations that displace the sample clear it.
+		for (let at = 7500; at <= 31_000; at += 500) model.observe(at);
+		assert.equal(model.live(31_000).estimated, false, "nothing of the child is left in the average");
+	});
+
+	it("keeps the marker on while a child this instance heard from has gone quiet", () => {
+		const model = new SessionRateModel({ smoothingMs: 6000, childStaleMs: 10_000 });
+		model.begin(0);
+		assert.equal(model.isWaitingOnChildren(), false, "no child has reported yet");
+		model.setLiveChildren(2);
+		assert.equal(model.isWaitingOnChildren(), false, "a count without a clock has nothing to age");
+		// A child is heard from by appearing: with the clock taken beside the count, an
+		// ask that is queued or still on its first turn ages instead of leaving the
+		// line frozen on its last reading.
+		model.setLiveChildren(0);
+		model.setLiveChildren(2, 500);
+		assert.equal(model.isWaitingOnChildren(), true, "a child that just appeared is waited on");
+		assert.equal(model.isChildRateStale(10_500), false, "the window counts from when it appeared");
+		assert.equal(model.isChildRateStale(10_501), true, "and it ages after the window");
+		model.setLiveChildren(0);
+		model.setLiveChildren(2);
+		model.addChildTokens(4000, 1000);
+		assert.equal(model.isWaitingOnChildren(), true);
+		assert.equal(model.isChildRateStale(9000), false, "a child that just reported is not stale");
+		assert.equal(model.live(9000).estimated, true, "the average still holds the report");
+
+		// Nothing arrives for longer than the window: the number is a reading held
+		// from the last report, and it has to say so.
+		assert.equal(model.isChildRateStale(11_001), true);
+		// The caller advances the clock, which is what stops the number hanging.
+		const before = model.live(11_001).smoothed;
+		model.observe(12_001);
+		assert.ok(model.live(12_001).smoothed < before, "a silent child's rate must sink");
+
+		// Children finishing is what ends it: silence then means an idle session.
+		model.setLiveChildren(0);
+		assert.equal(model.isWaitingOnChildren(), false);
+		assert.equal(model.isChildRateStale(20_000), false);
+		// And a fresh report makes the number current again.
+		model.setLiveChildren(1);
+		model.addChildTokens(500, 30_000);
+		assert.equal(model.isChildRateStale(30_100), false);
+	});
+
+	it("measures a child's turn over the turn's own interval", () => {
+		const model = new SessionRateModel({ smoothingMs: 6000, bucketMs: 500 });
+		model.begin(0);
+		// The tick keeps the clock moving while the child works, so no gap is left
+		// between the two reports: the turn is the 54 seconds they span.
+		for (let at = 500; at < 54_000; at += 500) model.observe(at);
+		model.addChildTokens(2000, 54_000, 54_000);
+		model.addChildTokens(1, 54_500, 500);
+		const bar = model.sparkline.at(-1) ?? 0;
+		// 2000 tokens in 54 seconds is about 37 tok/s. Divided by the meter's own
+		// observations instead — never more than a tick apart — the same report drew
+		// thousands, which is the rate nobody produced.
+		assert.ok(bar > 30 && bar < 45, `the bar is not the turn's rate: ${bar}`);
+	});
+
+	it("never discards the open bucket when the clock advances", () => {
+		const model = new SessionRateModel({ smoothingMs: 6000, bucketMs: 500 });
+		model.begin(0);
+		model.beginMessage(0);
+		// The session streams a little, then the child clock ticks past the bucket
+		// boundary before any further delta arrives.
+		model.addDelta("x".repeat(40), 100);
+		model.observe(600);
+		const bars = model.sparkline;
+		assert.ok((bars.at(-1) ?? 0) > 0, `the tick emptied the open bucket: ${bars.join(",")}`);
+	});
+
+	it("does not scale a child's reported usage with the calibration", () => {
+		const model = new SessionRateModel({ smoothingMs: 6000 });
+		model.begin(0);
+		// 4000 tokens over the one second since the series started: a 4000 tok/s bar.
+		model.addChildTokens(4000, 1000);
+		// A message the provider counted at four times pi's estimate teaches the model
+		// a factor of four. A child's total is the engine's own accounting, which no
+		// calibration governs: scaling it credited the same output again, and the bar
+		// that followed showed a rate nobody produced.
+		model.learnCalibration({ tokens: 400, elapsedMs: 4000, peakRate: 100, exact: true, ttftFrom: "turn" }, 100);
+		assert.equal(model.calibrationFactor, 4);
+		// The next report closes that bucket, so the bar it drew can be read.
+		model.addChildTokens(1, 1600);
+		const bar = model.sparkline.at(-1) ?? 0;
+		assert.ok(bar > 3000, `the child's output is not in the bar: ${bar}`);
+		assert.ok(bar < 6000, `the calibration scaled the child's output: ${bar}`);
+	});
+
+	it("lets a parent bar set the message peak after a child's bucket", () => {
+		const model = new SessionRateModel({ smoothingMs: 6000, bucketMs: 500 });
+		model.begin(0);
+		// A child report lands in the first bucket, and that bucket is drawn when the
+		// clock passes it: a child bar says nothing about the parent's own speed, and
+		// must not keep the next, parent bar out of the message peak.
+		model.addChildTokens(3000, 100);
+		model.observe(600);
+
+		// The parent now writes a bar of its own, and that bar is the message's peak.
+		model.beginMessage(600);
+		for (let i = 1; i <= 5; i++) model.addDelta("x".repeat(40), 600 + i * 60);
+		const record = model.endMessage(900, 50);
+		assert.ok((record?.peakRate ?? 0) > 100, `the parent's own bar was lost: ${record?.peakRate}`);
+	});
+
+	it("forgets child output when the live series restarts", () => {
+		const model = new SessionRateModel({ smoothingMs: 6000 });
+		model.begin(0);
+		model.addChildTokens(4000, 1000);
+		assert.ok(model.live(1000).smoothed > 0);
+
+		// A fresh session owns nothing the old one measured.
+		model.begin(2000);
+		assert.equal(model.live(2000).estimated, false);
+		assert.equal(model.live(2000).smoothed, 0);
+	});
 });
 
 describe("SessionRateModel statistics", () => {

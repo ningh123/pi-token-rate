@@ -108,7 +108,11 @@ const MAX_MESSAGE_AGE_MS = 6 * 60 * 60 * 1000;
 export interface RateViewSnapshot {
 	/** Smoothed session rate shown as the headline number. */
 	rate: number;
-	/** True when the headline comes from provider-reported usage only. */
+	/**
+	 * True when the headline is a fresh measurement built from provider-reported
+	 * usage only: no estimate from deltas, no child's turn report, and nothing
+	 * held from a child that has gone quiet.
+	 */
 	exact: boolean;
 	trace: readonly number[];
 	/** Vertical scale of the trace, held steady while idle. */
@@ -187,9 +191,11 @@ export class RateView {
 	 * True when the headline number is measured rather than estimated.
 	 *
 	 * A message in flight is always an estimate, so the `~` marker stays until
-	 * the provider reports its usage.
+	 * the provider reports its usage. Child output arrives as cumulative reports
+	 * at turn boundaries, so a rate that still holds some of it is an estimate
+	 * too, however exact each report was.
 	 */
-	get exact(): boolean {
+	private get exact(): boolean {
 		return this.model.stats.allExact && !this.model.isMessageActive;
 	}
 
@@ -198,10 +204,13 @@ export class RateView {
 		const live = this.model.live(now);
 		const stats = this.model.stats;
 		const children = readChildren(this.model.children);
+		// Before anything is generated, the headline is the session average, which is
+		// measured: the `~` belongs to the number actually on screen, not to a child
+		// report the fallback does not hold.
+		const liveRate = live.smoothed > 0;
 		return {
-			// Before anything is generated, show the session rate rather than 0.
-			rate: live.smoothed > 0 ? live.smoothed : stats.averageRate,
-			exact: this.exact,
+			rate: liveRate ? live.smoothed : stats.averageRate,
+			exact: this.exact && !(liveRate && live.estimated),
 			trace: this.model.sparkline,
 			traceMax: this.model.traceMax,
 			peakRate: stats.peakRate,
@@ -337,13 +346,14 @@ export class RateView {
 		}
 		// Subagent children are output this session is responsible for but never
 		// sees: their sessions stream to nobody here. The row is the whole account,
-		// because a number that cannot be timed cannot enter a rate either.
+		// kept apart from the session's own rates; the growth of the running ones
+		// moves the live rate instead.
 		const children = readChildren(this.model.children);
 		if (children) {
 			row(
 				"children",
 				`${formatTokens(children.output)}${children.lowerBound ? "+" : ""} tok`,
-				`${countLabel(children.children, "subagent")} · parallel output, never in the rates above`,
+				`${countLabel(children.children, "subagent")} · parallel output, absent from the average, the peak and the spread`,
 			);
 		}
 
@@ -378,7 +388,7 @@ export class RateView {
 		}
 		if (children) {
 			notes.push(
-				"subagent output is accounted apart from any rate: live per child turn while children run, reconciled from finished runs at turn boundaries",
+				"subagent output is reconciled from finished runs, and the growth of a running child moves the line's rate and its trace at each of its turns; the average, the peak and the spread stay the session's own replies",
 			);
 			if (children.lowerBound) {
 				notes.push("some async subagent usage could not be read, so the child output is a lower bound");
@@ -386,8 +396,8 @@ export class RateView {
 		}
 		notes.push(
 			stats.allExact
-				? "every rate comes from provider-reported usage"
-				: "rates marked ~ are estimated from stream deltas; the rest are provider-reported",
+				? "every rate of the session's own replies comes from provider-reported usage"
+				: "rates marked ~ are estimated from stream deltas, or hold a child's turn, or are held from a child that has gone quiet; the rest are provider-reported",
 		);
 		if (this.model.isMessageActive) notes.push("a message is in flight, so the totals exclude it");
 
@@ -493,10 +503,11 @@ export function buildWidgetLines(
 		all.push({ text: `ttft ${formatDuration(snapshot.meanTtftMs)}`, repeatsHeadline: false });
 	}
 	// Output the session is responsible for but never sees: subagent children
-	// stream to their own sessions, so their tokens come from what pi-subagents
-	// accounts — live per child turn while they run, reconciled at boundaries.
-	// It stays on the line while a message streams, because parallel children keep
-	// producing through the parent's own reply.
+	// stream to their own sessions, so their tokens come from what the engines
+	// account — live per child turn while they run, reconciled at boundaries.
+	// The growth of those live totals is what moves the headline; this is the
+	// cumulative account beside it. It stays on the line while a message streams,
+	// because parallel children keep producing through the parent's own reply.
 	if (snapshot.children) {
 		all.push({
 			text: `sub ${formatTokens(snapshot.children.output)}${snapshot.children.lowerBound ? "+" : ""} tok`,

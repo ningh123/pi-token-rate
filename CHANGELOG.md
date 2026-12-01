@@ -6,6 +6,73 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Changed
+
+- The headline rate now covers the whole session. The growth of what a running
+  subagent child reports is fed into the same live series as the session's own
+  streamed deltas, so a pi-subflow workflow or a pi-subagents run makes the
+  `tok/s` number and the trace move instead of only the `sub` segment. Only the
+  live views feed it — never the settled `cost` report, whose totals may
+  predate this instance and would replay as a burst — and a child's first
+  reported total is taken as a baseline, so a meter that loads mid-run does not
+  claim work it never watched. A first notice may already carry a total — an ask
+  first sighted mid-run, or one of a resumed run — and whatever it carries is
+  that baseline, never throughput. Child output arrives at each
+  turn rather than per delta, so a rate that still holds some is shown with
+  `~`; so is one held while a running child has gone quiet — the line advances
+  its own clock then, so the number sinks instead of hanging on a reading that
+  has gone stale. `avg`, `peak`, `spread`, the session total, and the message in
+  flight keep describing the session's own replies, and a child bar can never
+  become a message's recorded peak. The `children` row of `/token-rate stats`
+  now says which of those figures hold its tokens.
+
+### Fixed
+
+- A child's turn is measured over the interval between that ask's own two
+  reports instead of over the meter's clock, so a bar fed by a child is the rate
+  its turn ran at: a 55-second turn of 2000 tokens read as thousands of tokens a
+  second, and now reads as the ~37 it produced.
+- A tick of the child clock no longer discards the open trace bucket. The tick
+  ran through the path that drops a bucket to hold the trace still while a tool
+  runs, so every tick that crossed a bucket boundary threw away whatever the
+  session had streamed into it — about half the bars of a long reply.
+- An ask that settles leaves the live children at once, once its final total has
+  been fed. pi-subflow counts a billed ask that reported nothing in
+  `unresolvedAsyncChildren` instead of listing it in `children`, so the cost
+  report could never retire it: from the first cancelled ask on, the count never
+  returned to zero and the line kept sinking with `~` after the last child had
+  ended.
+- A child that is running before its first report — queued behind the
+  concurrency limit, or on a first turn that has not ended — now holds the
+  clock, so the rate ages and carries `~` instead of freezing on its last
+  reading. A meter that loads mid-run and takes the first total as a baseline
+  no longer freezes either.
+- An ask that a stop cancelled and a resume ran again now starts a new baseline
+  instead of being held at the previous total, and the report that counted the
+  previous attempt no longer keeps the new attempt's output out of the series.
+- A `cost` report that names another session is ignored: two runtimes of one
+  engine can listen on the same request channel while a session is replaced, and
+  each answers with its own session's account.
+- A `pi-subflow:usage` event that carries no usage block is read as no news
+  rather than as a total of zero, so the next real total is not replayed from it.
+- The `~` marker now follows the average it describes instead of a clock beside
+  it: a rate that still held about a third of a child's output was shown as
+  exact one smoothing constant after the report, and the same marker no longer
+  appears on a session average the headline falls back to.
+- A child bar no longer keeps the next bar, which is the session's own, out of
+  the recorded message peak.
+- Learning a new calibration no longer rescales a child's reported usage, which
+  credited that output again as a burst at a rate nobody produced.
+- A child's output reaching the live series in the same instant as another
+  observation no longer flips the marker without moving the number.
+- The test fixtures now mirror what pi-subflow sends: `childTotal` and `total`
+  are derived from the children as the server derives them, an unbilled row
+  carries the zeroed usage it is reported with, and a success reply is the
+  envelope the server emits. The suite covers the settle of an ask that reported
+  nothing, a restarted ask's smaller total, a child that has not reported yet,
+  another session's report, a turn measured over its own interval, and a tick
+  that must not empty the trace.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added
